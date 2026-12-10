@@ -91,3 +91,12 @@ docs/decisions/*
 기존 데이터를 대량으로 바꾸는 동작(재생성·재매핑·재분류)은 **프리뷰 → 확인 → 실행** 2단계를 거친다. 프리뷰 단계는 DB 를 바꾸지 않는다.
 
 한 건씩 하는 일반 CRUD 는 해당하지 않는다. 다만 되돌릴 수 없는 동작에는 확인을 받는다.
+
+## Work records (zero loss)
+
+Owner rule, 2026-12-07: work records must survive session compaction with zero loss.
+
+- Two levels since 2026-12-10 (studio-devops #25). Right after opening, merging or closing a PR, pushing to a default branch, opening or closing an issue, making a decision or spending money, append one line to your thread's own log `worklog/log/<thread-slug>.md` (`/mnt/project-files/worklog/log/`). Line: `- YYYY-MM-DD HH:MM | <repo> | <#N / issue #N / push <sha7> / -> | <state> | <one-sentence summary>` (KST, no links). Only your thread writes that file. Append only. Do not wait for the end of the session.
+- Do not write to `worklog/WORKLOG.md`. Only the coordinator writes it, consolidating thread logs at `작업끝!`.
+- Keep state and next step in the thread status file `worklog/threads/<thread-slug>.md` (same slug). A Remote Control (PC) session cannot reach the shared folder: the cloud thread that started it writes its lines.
+- Studio-wide rules: [studio-devops `RULES.md`](https://github.com/Studio-Sacrum-Impietatis/studio-devops/blob/main/RULES.md) §1-1.
