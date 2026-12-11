@@ -1402,6 +1402,42 @@
   - 400: `month` 형식 오류
   - 500: DB 오류
 
+### GET /summary/budget-projection
+- **Method**: GET
+- **Path**: `/api/transactions/summary/budget-projection`
+- **요청 파라미터**:
+  - `month`: 조회할 달 (YYYY-MM, 선택. 없으면 이번 달)
+- **응답 스키마**: 예산이 있는 활성 카테고리마다 월말 추정의 재료를 나눠서 준다(#750). 추정·판정은 호출부가 한다
+  ```json
+  {
+    "month": "YYYY-MM",
+    "today": "YYYY-MM-DD",
+    "state": "past | current | future",
+    "daysInMonth": number,
+    "elapsedDays": number,
+    "data": [
+      {
+        "id": number,
+        "name": string,
+        "major_type": string,
+        "monthly_budget": number,
+        "spent": number,
+        "spentToDate": number,
+        "recordedAhead": number,
+        "recurringAhead": number,
+        "trendBase": number
+      }
+    ]
+  }
+  ```
+  - `spent` 는 `budget-status` 와 같은 값(그 달 전체)이고 `spentToDate + recordedAhead` 와 같다
+  - `recordedAhead`: 오늘 뒤 날짜로 이미 기록된 거래. 할부 회차는 늘 «할부회차금» 분류라 다른 분류에서는 대개 0
+  - `recurringAhead`: 오늘 뒤 반복거래 발생분 중 아직 거래가 없는 것의 합
+  - `trendBase`: 오늘까지 직접 입력·임포트(`origin='manual'`) 거래만. 파생·반복 거래는 빠진다
+- **에러 케이스**:
+  - 400: `month` 형식 오류
+  - 500: DB 오류
+
 ### GET /summary/top-merchants
 - **Method**: GET
 - **Path**: `/api/transactions/summary/top-merchants`
