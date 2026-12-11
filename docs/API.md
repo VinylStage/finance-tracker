@@ -1753,6 +1753,13 @@
 - **비고**: 모르는 `mode` 나 형식이 어긋난 `startsOn` 은 400. 「프리뷰 → 확인 → 실행」
   에서 실행 쪽이고, 프리뷰는 위 엔드포인트다.
 
+### POST /api/recurring-rules/preview
+이 규칙을 **만들면** 따라잡기가 몇 건을 만드는지 센다(#744). **DB 를 바꾸지 않는다.**
+
+- **Body**: `POST /api/recurring-rules` 와 같다(같은 정규화·검사 함수)
+- **응답**: `{ rule: {category_id, merchant, amount, day_of_month, payment_method_id, payment_style, freq, interval, starts_on, ends_on, month_of_year}, from, to, today, dates: string[], count, totalAmount }`
+- **비고**: 새 규칙은 처리한 달·발생 기록이 없으므로 `windowFor`·`occurrencesBetween` 만으로 `runCatchup` 과 같은 수가 나온다(`newRulePreview`). 시작일이 미래면 `count` 0. 오류는 생성과 같은 400
+
 ### GET /api/recurring-rules/due
 이번 달(기본값) 아직 처리하지 않은 규칙 목록. 대시보드의 "이번 달 반복 거래 확인" 이
 쓴다.
