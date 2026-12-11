@@ -11,6 +11,7 @@ const { runAs } = require('../utils/auditContext');
 const { parseBanksalad, planImport, applyPlan } = require('../services/banksaladImport');
 
 // 뱅크샐러드 「가계부 내역」 엑셀 가져오기(#816). ?preview=true 면 DB 를 바꾸지 않는다.
+// ?since=YYYY-MM-DD 면 그 이전 행은 넣지 않는다(#818).
 
 // 1년치 내보내기가 1MB 안팎이다. 카드 임포트와 같은 10MB 상한을 둔다.
 const upload = multer({
@@ -54,8 +55,12 @@ router.post('/', (req, res, next) => {
   try {
     if (!req.file) return res.status(400).json({ error: '업로드할 파일을 선택해 주세요.' });
     const isPreview = req.query.preview === 'true';
+    const since = req.query.since || null;
+    if (since && !/^\d{4}-\d{2}-\d{2}$/.test(since)) {
+      return res.status(400).json({ error: 'since 는 YYYY-MM-DD 형식이어야 합니다.' });
+    }
     const parsed = parseBanksalad(req.file.buffer);
-    const plan = planImport(parsed, loadOverrides());
+    const plan = planImport(parsed, loadOverrides(), { since });
     if (isPreview) return res.json({ preview: true, ...plan.summary });
     const imported = runAs('import', () => applyPlan(plan));
     res.json({ preview: false, imported, ...plan.summary });
