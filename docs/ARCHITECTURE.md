@@ -215,13 +215,22 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 계산만 하는 POST(`/api/installments/billing-estimate`)는 쓰기가 아니라서 읽기 툴로 연다(#743)
 - 카드 혜택 요약(`mcp/benefitSummary.js`)은 `rule_json` 해석을 `src/services/benefitRules` 에서
   그대로 가져온다. DB 를 열지 않는 순수 모듈이라 경계 안이고, 요약과 앱 계산이 같은 해석을 쓴다(#742)
-- 쓰기 툴은 지금 `ft_toggle_threshold_exclusion`(전월실적 제외 토글) 하나다(#742)
+- 쓰기 툴: `ft_toggle_threshold_exclusion`(#742), 거래 추가·고치기·지우기와 카테고리 월 예산, `ft_undo`(#741).
+  전부 기존 라우트를 거친다. 파생 거래 잠금은 라우트가 하고 브리지는 거부 문장을 그대로 돌려준다. 지운 카테고리·결제수단(#677)은
+  브리지가 활성 목록으로 먼저 거른다. 전체 삭제·임포트 라우트는 툴로 열지 않는다(테스트로 잠금). `ft_undo` 는 actor 가 mcp 인 작업만 되돌린다
 - 자연어 해석(#745)은 브리지 안의 순수 함수다: 기간 `mcp/period.js`, 분류·가맹점 후보 `mcp/resolve.js`(별칭 사전은 코드 상수).
   «오늘» 은 브리지 프로세스의 로컬 날짜다(루프백만 허용하므로 앱과 같은 기기). 합계는 `GET /api/transactions/summary/spending` 이 낸다
 - MCP Prompts(`mcp/prompts.js`)는 툴 호출 순서를 적은 문장이고 데이터를 읽지 않는다
 - 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
   앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
   말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
+- 예산 점검(#750) `ft_budget_status` 의 판정 규칙(80%·100%)은 `client/src/lib/budget.js` 한 곳뿐이다. CommonJS 인 브리지는 ESM 인
+  그 파일을 동적 import 로 읽어(`mcp/budget.js`) 화면과 같은 함수로 판정한다. 재료는 `GET /api/transactions/summary/budget-projection` 이
+  «오늘까지 쓴 것 / 오늘 뒤로 기록된 회차 / 반복거래 예정분 / 추세 바탕(manual 만)» 으로 나눠 주고, 월말 추정은 브리지가 계산한다.
+  정해진 지출과 추세를 섞지 않는다. 푸시 알림은 없다(물을 때 답하는 점검)
+- 반복 거래 툴(#744): 조회 3개는 기존 라우트를 감싼다. 등록 툴은 `dryRun` 기본 true 로 `POST /api/recurring-rules/preview` 를 먼저 부른다.
+  그 프리뷰는 `recurringCatchup.newRulePreview` 로, 따라잡기와 같은 `windowFor`·`occurrencesBetween` 을 써서 센 수가 실제 생성 수와 같다.
+  등록 툴은 따라잡기를 돌리지 않는다(시스템 작업이라 되돌리기 단위가 갈린다). 규칙 삭제 툴은 없다(#681 선행)
 - 초안 입력(#748): 파싱은 클라이언트 LLM, 앱은 `routes/draftImport.js` + `services/draftImport.js` 에서 검사·중복 판정(할부 중복 탐지의
   `merchantMatches` 재사용)·저장만 한다. 초안 스키마에 카드·승인·계좌번호 필드가 없고, 긴 숫자열은 거부한다. 할부 초안은 저장하지 않는다(ADR 0001).
   저장은 한 요청이라 action 하나, MCP 요청이면 actor=mcp 로 되돌릴 수 있다
