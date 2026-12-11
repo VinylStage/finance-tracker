@@ -72,7 +72,7 @@ git fetch origin && git ls-remote --heads origin | ... # 또는 각 브랜치의
 
 이 저장소는 스쿼시 머지를 쓴다. 선행 이슈 브랜치를 베이스로 삼으면 원본 커밋이 남아 develop 과 중복 충돌이 난다 (PR #294 에서 실제로 발생).
 
-머지는 저장소 소유자가 직접 한다. 머지 후 브랜치는 로컬·원격 모두 삭제한다.
+머지는 에이전트가 자기 PR을 직접 한다 (사용자, 2026-12-08). CI(`ci`, `validate-title`)가 녹색일 때만 머지하고, 머지 뒤 문제가 생기면 바로 고치거나 revert 한다. `develop` → `main` 릴리즈 PR 머지도 포함한다. 머지 후 브랜치는 로컬·원격 모두 삭제한다. 스튜디오 공통 규칙은 Studio-Sacrum-Impietatis/studio-devops `RULES.md` 5장.
 
 ## 문서 변경 승인 게이트
 
