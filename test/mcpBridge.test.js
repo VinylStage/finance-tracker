@@ -119,7 +119,7 @@ describe('B. 쓰기 게이트', () => {
     }
     assert.deepEqual(TOOLS.filter((t) => t.write).map((t) => t.name).sort(), [
       'ft_accept_recurring_suggestion', 'ft_categorize_apply', 'ft_create_transaction', 'ft_delete_transaction',
-      'ft_dismiss_recurring_suggestion', 'ft_import_draft_commit', 'ft_set_category_budget',
+      'ft_dismiss_anomaly', 'ft_dismiss_recurring_suggestion', 'ft_import_draft_commit', 'ft_set_category_budget',
       'ft_toggle_threshold_exclusion', 'ft_undo', 'ft_update_transaction',
     ]);
     // 지우는 툴은 destructiveHint 로 표시한다.
@@ -178,7 +178,7 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 35개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 36개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
@@ -187,7 +187,7 @@ describe('C. 실제 앱과 붙여서', () => {
         'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_categorize_preview', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
         'ft_import_draft_preview', 'ft_installment_billing_estimate', 'ft_installments',
-        'ft_list_categories', 'ft_list_payment_methods', 'ft_list_uncategorized', 'ft_list_undoable', 'ft_monthly_totals', 'ft_recommend_card',
+        'ft_list_anomalies', 'ft_list_categories', 'ft_list_payment_methods', 'ft_list_uncategorized', 'ft_list_undoable', 'ft_monthly_totals', 'ft_recommend_card',
         'ft_recurring_due', 'ft_recurring_rules', 'ft_recurring_suggestions',
         'ft_resolve_category', 'ft_resolve_merchant', 'ft_resolve_period', 'ft_revolving', 'ft_savings',
         'ft_search_transactions', 'ft_spending_query', 'ft_status', 'ft_top_merchants',
@@ -1672,6 +1672,136 @@ describe('M. 영수증·명세서·문자 초안 입력(#748)', () => {
     } finally {
       await ro.close();
     }
+  });
+});
+
+describe('N. 평소와 다른 결제(#749)', () => {
+  const N_PORT = PORT + 11;
+  const N_BASE = `http://127.0.0.1:${N_PORT}`;
+  let server;
+  let mcp;
+  let mcpWrite;
+  let food;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${N_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function addTx(date, amount, merchant, extra = {}) {
+    const r = await api('POST', '/api/transactions', { date, amount, merchant, category_id: food, ...extra });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  }
+
+  async function list(args = {}) {
+    const res = await mcp.client.callTool({ name: 'ft_list_anomalies', arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: N_PORT });
+    try {
+      food = (await api('GET', '/api/categories')).body.find((c) => c.name === '식비').id;
+      for (const d of ['2026-01-05', '2026-01-12', '2026-01-19', '2026-01-26']) await addTx(d, 9000, '테스트N국밥');
+      const spikeId = await addTx('2026-02-03', 45000, '테스트N국밥', { memo: '비밀 메모' });
+      await addTx('2026-02-10', 300000, '테스트N가전');
+      // 승인번호는 가져오기로만 들어온다. 겹치면 무결성 검사 표본에 그 번호가 실리므로
+      // 테스트 DB 에 직접 넣어 새지 않는지 본다.
+      const stationery = await addTx('2025-12-01', 1000, '테스트N문구');
+      const Database = require('better-sqlite3');
+      const raw = new Database(server.dbPath);
+      try {
+        raw.prepare('UPDATE transactions SET approval_number = ? WHERE id IN (?, ?)').run('87654321', spikeId, stationery);
+      } finally {
+        raw.close();
+      }
+      mcp = await connect({ config: { baseUrl: N_BASE, writeEnabled: false } });
+      mcpWrite = await connect({ config: { baseUrl: N_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (mcpWrite) await mcpWrite.close();
+    if (server) server.stop();
+  });
+
+  test('N-1. 이상 결제를 근거와 함께 내고, 금액은 정수·문자열로 준다', async () => {
+    const s = await list({ from: '2026-02-01', to: '2026-02-28' });
+    assert.deepEqual(s.anomalies.map((a) => a.kind).sort(), ['amount_spike', 'new_merchant_large']);
+    const spike = s.anomalies.find((a) => a.kind === 'amount_spike');
+    assert.deepEqual(spike.evidence.median, { value: 9000, formatted: '9,000원' });
+    assert.equal(spike.evidence.ratio, 5);
+    assert.match(spike.explanation, /중앙값 9,000원/);
+    assert.equal(s.dismissedCount, 0);
+  });
+
+  test('N-2. 메모·승인번호를 내보내지 않는다', async () => {
+    const s = await list({ from: '2026-02-01' });
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+    assert.equal(hasKeyDeep(s, 'approval_number'), false);
+    // 무결성 검사 표본에는 승인번호가 섞여 있어 이름·건수만 낸다.
+    assert.deepEqual(s.integrityIssues.find((i) => i.name === '중복 승인번호'), { name: '중복 승인번호', count: 1 });
+    for (const i of s.integrityIssues) assert.deepEqual(Object.keys(i).sort(), ['count', 'name']);
+    assert.ok(!JSON.stringify(s).includes('87654321'));
+  });
+
+  test('N-3. 할부 중복 후보·무결성 문제는 건수로 같이 주고, 끌 수 있다', async () => {
+    const s = await list({ from: '2026-02-01' });
+    assert.equal(s.installmentDuplicates.count, 0);
+    assert.deepEqual(s.installmentDuplicates.totalAmount, { value: 0, formatted: '0원' });
+    assert.ok(Array.isArray(s.integrityIssues));
+    const off = await list({ from: '2026-02-01', includeOtherChecks: false });
+    assert.equal('installmentDuplicates' in off, false);
+    assert.equal('integrityIssues' in off, false);
+  });
+
+  test('N-4. kinds 로 좁힌다', async () => {
+    const s = await list({ from: '2026-02-01', kinds: ['new_merchant_large'] });
+    assert.deepEqual(s.anomalies.map((a) => a.kind), ['new_merchant_large']);
+  });
+
+  test('N-5. 읽기 전용 연결에서는 «정상» 처리를 못 한다', async () => {
+    const res = await mcp.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: 'new_merchant_large', key: 'tx:1' },
+    });
+    assert.equal(res.isError, true);
+  });
+
+  test('N-6. «정상» 처리는 목록에서 빼고 mcp 로 감사 로그에 남으며, 되돌릴 수 있다', async () => {
+    const target = (await list({ from: '2026-02-01' })).anomalies.find((a) => a.kind === 'new_merchant_large');
+    const d = await mcpWrite.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: target.kind, key: target.key, reason: '테스트 정상' },
+    });
+    assert.ok(!d.isError, d.content[0].text);
+    assert.deepEqual(d.structuredContent, { kind: target.kind, key: target.key, dismissed: true, changed: true });
+
+    const after1 = await list({ from: '2026-02-01' });
+    assert.ok(!after1.anomalies.some((a) => a.key === target.key && a.kind === target.kind));
+    assert.equal(after1.dismissedCount, 1);
+    const shown = await list({ from: '2026-02-01', includeDismissed: true });
+    assert.equal(shown.anomalies.find((a) => a.key === target.key && a.kind === target.kind).dismissed, true);
+
+    const log = await api('GET', '/api/audit/log?actor=mcp');
+    const rows = log.body.data;
+    assert.ok(rows.some((r) => r.actor === 'mcp' && r.table_name === 'anomaly_dismissals'), JSON.stringify(log.body).slice(0, 300));
+
+    const r = await mcpWrite.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: target.kind, key: target.key, restore: true },
+    });
+    assert.equal(r.structuredContent.changed, true);
+    const after2 = await list({ from: '2026-02-01' });
+    assert.ok(after2.anomalies.some((a) => a.key === target.key && a.kind === target.kind));
   });
 });
 
