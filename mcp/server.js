@@ -9,9 +9,12 @@
 
 const { Server } = require('@modelcontextprotocol/sdk/server/index.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
-const { ListToolsRequestSchema, CallToolRequestSchema } = require('@modelcontextprotocol/sdk/types.js');
+const {
+  ListToolsRequestSchema, CallToolRequestSchema, ListPromptsRequestSchema, GetPromptRequestSchema,
+} = require('@modelcontextprotocol/sdk/types.js');
 const { createClient, DEFAULT_BASE_URL } = require('./client');
 const { TOOLS, listTools } = require('./tools');
+const { PROMPTS, getPrompt } = require('./prompts');
 const { version } = require('../package.json');
 
 function readConfig(env = process.env) {
@@ -28,7 +31,7 @@ function buildServer({ config = readConfig(), client, tools = TOOLS } = {}) {
 
   const server = new Server(
     { name: 'finance-tracker', version },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {}, prompts: {} } },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -55,6 +58,17 @@ function buildServer({ config = readConfig(), client, tools = TOOLS } = {}) {
     } catch (e) {
       return { isError: true, content: [{ type: 'text', text: e.message }] };
     }
+  });
+
+  // 프롬프트(#745)는 툴 호출 순서를 적은 문장일 뿐 데이터를 읽지 않는다.
+  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    prompts: PROMPTS.map((p) => ({ name: p.name, title: p.title, description: p.description, arguments: p.arguments })),
+  }));
+
+  server.setRequestHandler(GetPromptRequestSchema, async (req) => {
+    const p = getPrompt(req.params.name, req.params.arguments);
+    if (!p) throw new Error(`없는 프롬프트입니다: ${req.params.name}`);
+    return p;
   });
 
   return server;
