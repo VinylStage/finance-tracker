@@ -119,7 +119,7 @@ describe('B. 쓰기 게이트', () => {
     }
     assert.deepEqual(TOOLS.filter((t) => t.write).map((t) => t.name).sort(), [
       'ft_accept_recurring_suggestion', 'ft_create_transaction', 'ft_delete_transaction',
-      'ft_dismiss_recurring_suggestion', 'ft_set_category_budget',
+      'ft_dismiss_recurring_suggestion', 'ft_import_draft_commit', 'ft_set_category_budget',
       'ft_toggle_threshold_exclusion', 'ft_undo', 'ft_update_transaction',
     ]);
     // 지우는 툴은 destructiveHint 로 표시한다.
@@ -178,7 +178,7 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 32개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 33개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
@@ -186,7 +186,7 @@ describe('C. 실제 앱과 붙여서', () => {
         'ft_budget_status', 'ft_budget_vs_actual', 'ft_card_benefits', 'ft_card_billing', 'ft_card_missed_benefit',
         'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
-        'ft_installment_billing_estimate', 'ft_installments',
+        'ft_import_draft_preview', 'ft_installment_billing_estimate', 'ft_installments',
         'ft_list_categories', 'ft_list_payment_methods', 'ft_list_undoable', 'ft_monthly_totals', 'ft_recommend_card',
         'ft_recurring_due', 'ft_recurring_rules', 'ft_recurring_suggestions',
         'ft_resolve_category', 'ft_resolve_merchant', 'ft_resolve_period', 'ft_revolving', 'ft_savings',
@@ -1485,6 +1485,70 @@ describe('L. 반복 거래·구독 툴(#744)', () => {
       assert.ok(names.includes('ft_recurring_suggestions'));
       assert.ok(!names.includes('ft_accept_recurring_suggestion'));
       assert.ok(!names.includes('ft_dismiss_recurring_suggestion'));
+    } finally {
+      await ro.close();
+    }
+  });
+});
+
+describe('M. 영수증·명세서·문자 초안 입력(#748)', () => {
+  const M_PORT = PORT + 10;
+  const M_BASE = `http://127.0.0.1:${M_PORT}`;
+  let server;
+  let mcp;
+  const rows = [
+    { date: '2026-04-02', amount: 6000, merchant: '테스트M분식' },
+    { date: '2026-04-03', amount: 240000, merchant: '테스트M가전', installmentMonths: 3 },
+  ];
+
+  async function call(name, args) {
+    return mcp.client.callTool({ name, arguments: args });
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: M_PORT });
+    try {
+      mcp = await connect({ config: { baseUrl: M_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('M-1. 초안 스키마에 카드번호·승인번호·계좌번호 자리가 없다', () => {
+    for (const name of ['ft_import_draft_preview', 'ft_import_draft_commit']) {
+      const t = TOOLS.find((x) => x.name === name);
+      const item = t.inputSchema.properties.rows.items;
+      assert.equal(item.additionalProperties, false);
+      for (const k of Object.keys(item.properties)) assert.ok(!/card|approval|account/i.test(k), k);
+    }
+  });
+
+  test('M-2. 미리보기 → 저장, 할부 행은 저장 대상에서 빠지고 actor=mcp 로 남는다', async () => {
+    const p = await call('ft_import_draft_preview', { source: 'receipt', rows });
+    assert.ok(!p.isError, p.content[0].text);
+    assert.deepEqual(p.structuredContent.saveable, [0]);
+    assert.deepEqual(p.structuredContent.installments, [1]);
+    const c = await call('ft_import_draft_commit', { source: 'receipt', rows, include: [0], previewToken: p.structuredContent.previewToken });
+    assert.ok(!c.isError, c.content[0].text);
+    assert.equal(c.structuredContent.imported, 1);
+    const log = await (await fetch(`${M_BASE}/api/audit/log?actor=mcp&limit=50`)).json();
+    assert.ok(log.data.some((r) => r.action_id === c.structuredContent.actionId && r.table_name === 'transactions'));
+    const inst = await call('ft_import_draft_commit', { source: 'receipt', rows, include: [1], previewToken: p.structuredContent.previewToken });
+    assert.equal(inst.isError, true);
+  });
+
+  test('M-3. 쓰기 플래그가 꺼져 있으면 저장 툴은 없다', async () => {
+    const ro = await connect({ config: { baseUrl: M_BASE, writeEnabled: false } });
+    try {
+      const names = (await ro.client.listTools()).tools.map((t) => t.name);
+      assert.ok(names.includes('ft_import_draft_preview'));
+      assert.ok(!names.includes('ft_import_draft_commit'));
     } finally {
       await ro.close();
     }
