@@ -74,7 +74,7 @@ export default function AuditLog() {
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-semibold text-ink">변경 이력</h1>
         <div className="flex gap-1" role="group" aria-label="작업 주체 필터">
-          {['user', 'system', 'import', 'all'].map((a) => (
+          {['user', 'mcp', 'system', 'import', 'all'].map((a) => (
             <button
               key={a}
               type="button"
@@ -153,9 +153,9 @@ export default function AuditLog() {
                         </dl>
                       )}
 
-                      {/* 되돌리기는 사용자 작업이고 아직 안 되돌린 것에만 낸다.
+                      {/* 되돌리기는 사용자·AI(MCP) 작업이고 아직 안 되돌린 것에만 낸다(ADR 0011).
                           시스템·불러오기 작업에 버튼을 내면 눌렀다가 거부된다. */}
-                      {r.actor === 'user' && !r.undone_at && (
+                      {(r.actor === 'user' || r.actor === 'mcp') && !r.undone_at && (
                         <button
                           type="button"
                           onClick={() => undo(r.action_id)}
