@@ -9,7 +9,7 @@ const { serverError, errMsg } = require('../utils/errors');
 const { PAYMENT_STYLES, RECURRING_FREQS } = require('../constants');
 const {
   getLastCatchupSummary, setLastCatchupSummary, runCatchup, localToday,
-  reactivationPreview, reactivateRule,
+  reactivationPreview, reactivateRule, newRulePreview,
 } = require('../services/recurringCatchup');
 const { detectRecurringCandidates } = require('../services/recurrenceDetect');
 
@@ -286,6 +286,23 @@ router.post('/catchup/run', (req, res) => {
     res.json(summary);
   } catch (e) {
     serverError(res, e, 'recurring-rules');
+  }
+});
+
+// POST /api/recurring-rules/preview — 이 규칙을 만들면 따라잡기가 몇 건을 만드나(#744).
+//
+// **DB 를 바꾸지 않는다.** 시작일이 과거면 다음 따라잡기가 그 사이를 전부 채운다.
+// 만들기 전에 그 수를 보여 주기 위한 것이다. 검사는 만들 때와 같은 함수를 쓴다.
+// '/:id' 형태보다 앞에 둔다.
+router.post('/preview', (req, res) => {
+  try {
+    const body = normalizeRuleBody(req.body || {});
+    const err = validateRuleBody(body);
+    if (err) return res.status(400).json({ error: err });
+    const c = ruleColumns(body);
+    res.json({ rule: { ...c, memo: undefined }, ...newRulePreview(c) });
+  } catch (e) {
+    serverError(res, e, 'recurringRules');
   }
 });
 

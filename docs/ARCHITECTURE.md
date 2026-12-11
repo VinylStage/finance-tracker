@@ -227,6 +227,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
   그 파일을 동적 import 로 읽어(`mcp/budget.js`) 화면과 같은 함수로 판정한다. 재료는 `GET /api/transactions/summary/budget-projection` 이
   «오늘까지 쓴 것 / 오늘 뒤로 기록된 회차 / 반복거래 예정분 / 추세 바탕(manual 만)» 으로 나눠 주고, 월말 추정은 브리지가 계산한다.
   정해진 지출과 추세를 섞지 않는다. 푸시 알림은 없다(물을 때 답하는 점검)
+- 반복 거래 툴(#744): 조회 3개는 기존 라우트를 감싼다. 등록 툴은 `dryRun` 기본 true 로 `POST /api/recurring-rules/preview` 를 먼저 부른다.
+  그 프리뷰는 `recurringCatchup.newRulePreview` 로, 따라잡기와 같은 `windowFor`·`occurrencesBetween` 을 써서 센 수가 실제 생성 수와 같다.
+  등록 툴은 따라잡기를 돌리지 않는다(시스템 작업이라 되돌리기 단위가 갈린다). 규칙 삭제 툴은 없다(#681 선행)
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|

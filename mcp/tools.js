@@ -117,6 +117,74 @@ function projectSavings(s) {
   };
 }
 
+// 반복 규칙 한 줄(#744). 메모는 싣지 않는다.
+//
+// 월 환산(monthlyEquivalent): monthly 는 금액 ÷ interval, yearly 는 금액 ÷ (12 × interval),
+// daily 는 금액 × 365 ÷ 12 ÷ interval(한 달 평균 30.42일). 원 단위로 반올림한다.
+function monthlyEquivalent(r) {
+  const amount = Number(r.amount) || 0;
+  const interval = Number(r.interval) > 0 ? Number(r.interval) : 1;
+  if (r.freq === 'yearly') return Math.round(amount / (12 * interval));
+  if (r.freq === 'daily') return Math.round((amount * 365) / 12 / interval);
+  return Math.round(amount / interval);
+}
+
+// 반복 규칙 합계는 수입·저축을 지출과 나눈다. 한 숫자로 더하면 월급이 «고정비» 에 섞인다.
+const NOT_SPENDING = ['수입', '저축'];
+
+function splitTotals(rules, amountOf) {
+  const byMajorType = {};
+  for (const r of rules) {
+    const k = r.majorType || '미분류';
+    byMajorType[k] = (byMajorType[k] || 0) + amountOf(r);
+  }
+  const sum = (pred) => rules.filter(pred).reduce((s, r) => s + amountOf(r), 0);
+  return {
+    spending: won(sum((r) => !NOT_SPENDING.includes(r.majorType))),
+    savings: won(sum((r) => r.majorType === '저축')),
+    income: won(sum((r) => r.majorType === '수입')),
+    byMajorType: Object.fromEntries(Object.entries(byMajorType).map(([k, v]) => [k, won(v)])),
+  };
+}
+
+// 이름이 같거나 서로 포함 관계인 규칙. 앱의 후보 제외는 이름이 똑같을 때만 되므로(«영상» vs «영상 구독»)
+// 이미 있는 규칙을 다시 등록하는 이중 계산을 여기서 알린다.
+function compactName(s) {
+  return String(s || '').toLowerCase().replace(/[\s()[\]{}.,·_\-]/g, '');
+}
+
+function similarRulesFor(merchant, rules) {
+  const m = compactName(merchant);
+  if (m.length < 2) return [];
+  return rules
+    .filter((r) => {
+      const n = compactName(r.merchant);
+      return n.length >= 2 && (n.includes(m) || m.includes(n));
+    })
+    .map((r) => ({ ruleId: r.id, merchant: r.merchant, isActive: r.is_active === undefined ? true : r.is_active === 1 }));
+}
+
+function projectRule(r) {
+  return {
+    id: r.id,
+    merchant: r.merchant,
+    amount: won(r.amount),
+    freq: r.freq || 'monthly',
+    interval: r.interval || 1,
+    dayOfMonth: r.day_of_month,
+    monthOfYear: r.month_of_year || null,
+    startsOn: r.starts_on || null,
+    endsOn: r.ends_on || null,
+    isActive: r.is_active === undefined ? true : r.is_active === 1,
+    category: r.category_name || null,
+    categoryId: r.category_id,
+    majorType: r.major_type || null,
+    paymentMethod: r.payment_method_name || null,
+    paymentMethodId: r.payment_method_id || null,
+    monthlyEquivalent: won(monthlyEquivalent(r)),
+  };
+}
+
 const YMD = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
 const YM = { type: 'string', pattern: '^\\d{4}-\\d{2}$' };
 const ID = { type: 'integer', minimum: 1 };
@@ -639,6 +707,171 @@ const TOOLS = [
     async handler(client) {
       const res = await client.get('/api/savings');
       return { savings: ((res && res.data) || []).map(projectSavings) };
+    },
+  },
+  {
+    name: 'ft_recurring_rules',
+    title: '반복 거래 규칙(구독·고정비)',
+    description: '등록된 반복 거래 규칙(월세·구독료 등)과 규칙마다의 월 환산액, 그 합을 돌려준다. 월 환산: monthly 는 금액÷간격, yearly 는 금액÷(12×간격), daily 는 금액×365÷12÷간격. 기본은 켜진 규칙만.',
+    inputSchema: {
+      type: 'object',
+      properties: { includeInactive: { type: 'boolean', description: '꺼 둔 규칙도 포함' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const rows = await client.get(`/api/recurring-rules${args.includeInactive ? '?include_inactive=1' : ''}`);
+      const rules = (rows || []).map(projectRule);
+      const active = rules.filter((r) => r.isActive);
+      return {
+        generatedAt: generatedAt(),
+        rules,
+        activeCount: active.length,
+        activeMonthly: splitTotals(active, (r) => r.monthlyEquivalent.value),
+        note: '월 환산 합은 켜진 규칙만 더한다. spending 은 수입·저축 분류를 뺀 지출 규칙 합이다. 규칙에 없는 반복 결제(카드 자동결제 등)는 빠져 있을 수 있다 — ft_recurring_suggestions 로 찾는다.',
+      };
+    },
+  },
+  {
+    name: 'ft_recurring_due',
+    title: '이번 달 처리 안 된 반복 거래',
+    description: '그 달(기본 이번 달)에 아직 확인·건너뛰기를 하지 않은 켜진 반복 규칙 목록.',
+    inputSchema: {
+      type: 'object',
+      properties: { month: { ...YM, description: 'YYYY-MM. 없으면 이번 달' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const [res, cats] = await Promise.all([
+        client.get(`/api/recurring-rules/due${query({ month: args.month })}`),
+        client.get('/api/categories'),
+      ]);
+      const majorOf = new Map((cats || []).map((c) => [c.id, c.major_type]));
+      const rules = (res.data || []).map((r) => projectRule({ ...r, major_type: majorOf.get(r.category_id) }));
+      return { month: res.month, rules, totals: splitTotals(rules, (r) => r.amount.value) };
+    },
+  },
+  {
+    name: 'ft_recurring_suggestions',
+    title: '반복 거래 후보',
+    description: '서로 다른 3개월 이상 반복된 가맹점을 반복 규칙 후보로 돌려준다(이미 규칙이 있거나 거절한 가맹점 제외). amountVaries·dayVaries 가 true 인 후보는 금액·날짜가 흔들려 규칙 등록을 권하지 않는다. 후보를 자동으로 전부 등록하지 말고 사용자에게 하나씩 확인받는다.',
+    inputSchema: {
+      type: 'object',
+      properties: { months: { type: 'integer', minimum: 1, maximum: 60, description: '살펴볼 기간(개월), 기본 12' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const [res, existing] = await Promise.all([
+        client.get(`/api/recurring-rules/suggestions${query({ months: args.months })}`),
+        client.get('/api/recurring-rules?include_inactive=1'),
+      ]);
+      return {
+        scannedFrom: res.scanned_from,
+        candidates: (res.data || []).map((c) => ({
+          merchant: c.merchant,
+          occurrences: c.occurrences,
+          months: c.months,
+          firstSeen: c.first_seen,
+          lastSeen: c.last_seen,
+          amount: won(c.amount),
+          amountMin: won(c.amount_min),
+          amountMax: won(c.amount_max),
+          dayOfMonth: c.day_of_month,
+          categoryId: c.category_id,
+          paymentMethodId: c.payment_method_id,
+          paymentStyle: c.payment_style,
+          amountVaries: c.amount_varies,
+          dayVaries: c.day_varies,
+          similarRules: similarRulesFor(c.merchant, existing || []),
+        })).map((c) => ({ ...c, recommended: !c.amountVaries && !c.dayVaries && c.similarRules.length === 0 })),
+        note: '반복 규칙은 고정 금액을 전제한다. 금액이 달마다 다른 항목(통신비 등)은 규칙으로 등록하면 실제와 어긋난다. similarRules 가 있으면 이름이 비슷한 규칙이 이미 있다 — 같은 지출이면 등록하지 않는다(이중 계산).',
+      };
+    },
+  },
+  {
+    name: 'ft_accept_recurring_suggestion',
+    title: '반복 거래 규칙 등록',
+    description: '반복 규칙을 만든다. dryRun 이 기본 true 라 먼저 «이 규칙이 따라잡기로 만들 과거 거래 수·기간» 만 돌려준다 — 시작일이 과거면 그 사이 거래가 한꺼번에 생기기 때문이다. 그 결과를 사용자에게 보여 주고 확인을 받은 뒤 dryRun=false 로 다시 부른다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        merchant: { type: 'string', minLength: 1 },
+        amount: { type: 'integer', minimum: 1 },
+        dayOfMonth: { type: 'integer', minimum: 1, maximum: 31 },
+        categoryId: { ...ID },
+        paymentMethodId: { ...ID },
+        startsOn: { ...YMD, description: '첫 발생 기준일. 과거면 그 사이 거래가 생긴다' },
+        dryRun: { type: 'boolean', description: '기본 true' },
+      },
+      required: ['merchant', 'amount', 'dayOfMonth', 'categoryId', 'startsOn'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const body = {
+        merchant: args.merchant,
+        amount: args.amount,
+        day_of_month: args.dayOfMonth,
+        category_id: args.categoryId,
+        payment_method_id: args.paymentMethodId ?? null,
+        freq: 'monthly',
+        interval: 1,
+        starts_on: args.startsOn,
+      };
+      const [preview, existing] = await Promise.all([
+        client.post('/api/recurring-rules/preview', body),
+        client.get('/api/recurring-rules?include_inactive=1'),
+      ]);
+      const similarRules = similarRulesFor(args.merchant, existing || []);
+      const willCreate = {
+        count: preview.count,
+        total: won(preview.totalAmount),
+        from: preview.from,
+        to: preview.to,
+        dates: preview.dates,
+      };
+      if (args.dryRun !== false) {
+        return {
+          dryRun: true,
+          willCreate,
+          similarRules,
+          next: similarRules.length
+            ? '이름이 비슷한 규칙이 이미 있다. 같은 지출인지 사용자에게 먼저 묻고, 다르다고 하면 dryRun=false 로 다시 부른다.'
+            : '사용자가 확인하면 같은 값에 dryRun=false 로 다시 부른다.',
+        };
+      }
+      const created = await client.post('/api/recurring-rules', body);
+      return {
+        dryRun: false,
+        ruleId: created.id,
+        willCreate,
+        note: willCreate.count > 0
+          ? '과거 회차 거래는 앱의 다음 따라잡기(앱 시작 또는 반복 거래 화면)에서 만들어진다.'
+          : '과거 회차는 없다. 다음 발생일부터 만들어진다.',
+      };
+    },
+  },
+  {
+    name: 'ft_dismiss_recurring_suggestion',
+    title: '반복 거래 후보 거절',
+    description: '이 가맹점은 반복이 아니라고 기록한다. 이후 후보에 다시 나오지 않는다(화면에서 되돌릴 수 있다).',
+    inputSchema: {
+      type: 'object',
+      properties: { merchant: { type: 'string', minLength: 1 } },
+      required: ['merchant'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      await client.post('/api/recurring-rules/suggestions/dismiss', { merchant: args.merchant });
+      return { merchant: args.merchant, dismissed: true };
     },
   },
   {
