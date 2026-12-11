@@ -37,7 +37,7 @@ const TOOLS = [
   {
     name: 'ft_status',
     title: '가계부 앱 상태',
-    description: '가계부 앱이 켜져 있는지, 쓰기가 열려 있는지, 서버 시각과 거래가 있는 연도를 알려 준다.',
+    description: '가계부 앱이 켜져 있는지, 쓰기가 열려 있는지, 서버 시각과 거래가 있는 연도를 알려 준다. 오늘(today) 이후 연도의 거래는 앞으로 청구될 할부 회차다.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: READ_ONLY,
     write: false,
@@ -48,6 +48,8 @@ const TOOLS = [
       return {
         serverUp: Boolean(health && health.ok),
         asOf: health && health.ts,
+        // 할부 회차는 미래 날짜 거래로 저장된다. dataYears.to 가 올해보다 크면 그 뒤는 예정분이다.
+        today: health && health.ts ? String(health.ts).slice(0, 10) : null,
         writeEnabled: ctx.writeEnabled,
         dataYears: { from: list.length ? list[list.length - 1] : null, to: list.length ? list[0] : null },
       };

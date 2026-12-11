@@ -175,6 +175,7 @@ describe('C. 실제 앱과 붙여서', () => {
     assert.equal(s.serverUp, true);
     assert.equal(s.writeEnabled, false);
     assert.equal(s.dataYears.to, '2026');
+    assert.match(s.today, /^\d{4}-\d{2}-\d{2}$/);
   });
 
   test('C-3. 카테고리 금액은 정수와 문자열을 같이 낸다', async () => {
