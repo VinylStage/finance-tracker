@@ -2165,3 +2165,28 @@
 - **동작**: 프리뷰를 다시 계산해 지문이 같을 때만 쓴다. 한 트랜잭션·한 요청이라 감사 로그의 `action_id` 하나로 묶이고 실행취소 한 번에 전부 돌아간다. `remember` 는 `merchant_category_map` 에 `source='llm_confirmed'` 로 적는다(manual 은 덮지 않는다)
 - **응답**: `{ ok:true, updated, remembered, skipped:[{merchant,reason}], action_id|null }` (바꾼 것이 없으면 `action_id` 는 null)
 - **오류**: 428 `{preview_required:true}` 토큰 없음 · 409 `{preview_stale:true}` 프리뷰 뒤 대상·매핑이 바뀜 · 400 지시 오류
+
+## anomalies.js
+
+평소와 다른 결제(#749). 탐지는 `services/anomalyDetect.js` 순수 함수, 라우트는 읽기와 «정상» 판정 기록만 한다.
+거래를 지우거나 고치지 않는다. 사기 탐지가 아니라 이 기기에 기록된 거래 기준의 «평소와 다름» 이다.
+
+### GET /api/anomalies
+- **Query**: `from`·`to`(YYYY-MM-DD, 선택, 결과로 낼 결제의 날짜 범위) · `kinds`(쉼표 구분, `amount_spike`·`new_merchant_large`·`price_change`·`same_day_duplicate`, 기본 전부) · `include_dismissed`(값이 있으면 «정상» 처리한 것도 낸다)
+- **동작**: 수입이 아닌 카테고리의 거래 중 `origin='manual'`(또는 비어 있음)·금액 > 0·가맹점 있는 것만 본다. 비교 이력은 `from` 앞까지 쓴다
+  - `amount_spike`: 같은 가맹점 이전 결제 중앙값의 3배 이상, 이전 결제 4회 이상일 때만. 6배 이상이면 `severity: high`
+  - `new_merchant_large`: 처음 기록된 가맹점에서 200,000원 이상
+  - `price_change`: 같은 금액이 3회 이어진 뒤 금액이 바뀜. 같은 결제가 `amount_spike` 로 잡히면 내지 않는다
+  - `same_day_duplicate`: 같은 날·같은 금액·같은 가맹점 2건 이상을 한 묶음으로
+- **응답**: `{ data: [{kind, key, transactionIds[], merchant, date, explanation, evidence, severity, dismissed}], dismissedCount }`. `key` 는 `tx:<id>` 또는 `tx:<id>,<id>`
+- **오류**: 400 날짜 형식·모르는 kind
+
+### POST /api/anomalies/dismiss
+- **Body**: `{ kind, key, reason? }` (`key` 는 목록 값 그대로, 500자 이하. `reason` 은 200자에서 자른다)
+- **동작**: `anomaly_dismissals` 에 한 행. 같은 `(kind, key)` 는 한 번만 남는다
+- **응답**: `{ ok: true, created: 0|1 }` · 400 kind/key 오류
+
+### POST /api/anomalies/restore
+- **Body**: `{ kind, key }`
+- **동작**: 판정을 지운다. 다음 목록에 다시 나온다
+- **응답**: `{ ok: true, restored: 0|1 }` · 400 kind/key 오류
