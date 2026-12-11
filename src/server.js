@@ -46,6 +46,7 @@ app.use('/api/exchange',     require('./routes/exchange'));
 app.use('/api/stocks',       require('./routes/stocks'));
 app.use('/api/csv-import',   require('./routes/csvImport'));
 app.use('/api/card-import',  require('./routes/cardImport'));
+app.use('/api/banksalad-import', require('./routes/banksaladImport'));
 app.use('/api/guide',        require('./routes/guide'));
 app.use('/api/card-policies', require('./routes/cardPolicies'));
 app.use('/api/audit',        require('./routes/audit'));
