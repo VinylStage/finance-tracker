@@ -1666,7 +1666,9 @@
 
 뱅크샐러드 형식에는 승인번호와 할부 정보가 없어 카드 임포트와 판정이 다르다.
 
-- `타입=지출` 행만 읽는다. 수입·이체는 개수만 센다(`otherTypeRows`).
+- `타입=지출` 행만 읽는다. 수입·이체는 개수만 센다(`otherTypeRows`). 금액 0 행도 개수만 센다(`zeroAmountRows`).
+- 아래 판정은 **앱 결제수단 단위**로 한다. 뱅크샐러드 결제수단 여러 개가 한 결제수단으로 모이면
+  기준일·할부·반복 거래·기존 건수를 함께 쓴다. 건수는 원래 뱅크샐러드 결제수단별로 센다.
 - 결제수단 → `payment_methods`: 이름이 `○○카드` 인 결제수단에서 `○○` 를 키워드로 삼아,
   `카드` 가 들어간 뱅크샐러드 결제수단 이름에 **하나만** 들어 있으면 붙인다. `신용카드`·`체크카드`
   (기본 분류값)는 키워드가 되지 않는다. 못 붙인 것은 넣지 않고 `unmapped` 로 알린다.
@@ -1692,7 +1694,7 @@
   {
     "preview": "boolean",
     "imported": "number (실행일 때만)",
-    "expenseRows": "number", "otherTypeRows": "number",
+    "expenseRows": "number", "otherTypeRows": "number", "zeroAmountRows": "number",
     "invalid": [{ "line": "number", "reason": "날짜 | 금액 | 결제수단" }],
     "methods": [{ "method": "string", "paymentMethod": "string", "paymentMethodId": "number",
                   "mapping": "keyword | override", "cutoff": "YYYY-MM-DD | null",

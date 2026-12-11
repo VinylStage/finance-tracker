@@ -111,10 +111,12 @@ describe('파싱', () => {
       exp('2026-11-03', '월급', 100000, '가나은행 통장', { type: '수입' }),
       exp('2026-11-04', '내계좌', -20000, '가나은행 통장', { type: '이체' }),
       exp('', '날짜없음', -1000),
+      exp('2026-11-05', '영원', 0),
     ], { preamble: [['뱅크샐러드 내보내기'], []] });
     const parsed = parseBanksalad(buf);
     assert.strictEqual(parsed.expenses.length, 1);
     assert.strictEqual(parsed.otherTypes, 2);
+    assert.strictEqual(parsed.zeroAmount, 1);
     assert.deepStrictEqual(parsed.invalid.map((r) => r.reason), ['날짜']);
   });
 
@@ -202,6 +204,29 @@ describe('계획', () => {
     assert.strictEqual(methodSummary(p, '가나카드').skipped.before_cutoff, 1);
     assert.strictEqual(methodSummary(p, '다라카드').new, 1);
     assert.strictEqual(p.toInsert[0].payment_method_id, pmDara);
+  });
+});
+
+describe('한 결제수단에 모이는 여러 카드', () => {
+  test('기존 거래 개수를 카드끼리 나눠 쓴다(같은 거래를 두 번 넣지 않는다)', () => {
+    addTx('2026-11-03', 7000, pmGana);
+    addTx('2026-11-03', 7000, pmGana);
+    const p = plan([
+      exp('2026-11-03', '카드1', -7000, '가나 첫째카드'),
+      exp('2026-11-03', '카드2', -7000, '가나 둘째카드'),
+      exp('2026-11-03', '카드2 또', -7000, '가나 둘째카드'),
+    ]);
+    const first = p.summary.methods.find((m) => m.method === '가나 첫째카드');
+    const second = p.summary.methods.find((m) => m.method === '가나 둘째카드');
+    assert.strictEqual(first.skipped.duplicate + second.skipped.duplicate, 2);
+    assert.strictEqual(p.summary.totals.new, 1);
+  });
+
+  test('할부 한 건은 한 카드에서만 소진된다', () => {
+    db.prepare(`INSERT INTO installments (purchase_date, merchant, total_amount, months, monthly_amount, payment_method_id, start_billing_month)
+      VALUES ('2026-11-05', '할부', 90000, 3, 30000, ?, '2026-12')`).run(pmGana);
+    const p = plan([exp('2026-11-05', 'a', -90000, '가나 첫째카드'), exp('2026-11-05', 'b', -90000, '가나 둘째카드')]);
+    assert.strictEqual(p.summary.totals.new, 1);
   });
 });
 

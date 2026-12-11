@@ -100,6 +100,7 @@ function parseBanksalad(buffer) {
   const expenses = [];
   const invalid = [];
   let otherTypes = 0;
+  let zeroAmount = 0;
   for (let r = headerRow + 1; r < data.length; r++) {
     const cells = data[r] || [];
     if (cells.every((c) => cellText(c) === '')) continue;
@@ -107,8 +108,10 @@ function parseBanksalad(buffer) {
     const date = toIsoDate(col(cells, '날짜'));
     const amount = toAmount(col(cells, '금액'));
     const method = cellText(col(cells, '결제수단'));
-    if (!date || amount === null || amount === 0 || !method) {
-      invalid.push({ line: r + 1, reason: !date ? '날짜' : (amount === null || amount === 0) ? '금액' : '결제수단' });
+    // 금액 0 행은 실제 파일에 섞여 나온다(결제 없는 기록). 넣을 것이 없으니 개수만 센다.
+    if (amount === 0) { zeroAmount++; continue; }
+    if (!date || amount === null || !method) {
+      invalid.push({ line: r + 1, reason: !date ? '날짜' : amount === null ? '금액' : '결제수단' });
       continue;
     }
     expenses.push({
@@ -125,7 +128,7 @@ function parseBanksalad(buffer) {
       memo: cellText(col(cells, '메모')),
     });
   }
-  return { expenses, invalid, otherTypes };
+  return { expenses, invalid, otherTypes, zeroAmount };
 }
 
 function cardKey(paymentMethodName) {
@@ -266,20 +269,30 @@ function planImport(parsed, overrides = {}) {
     entry.rows.push({ ...row, pmId: entry.summary.paymentMethodId });
   }
 
+  // 판정은 **앱 결제수단 단위**로 한다. 뱅크샐러드 결제수단 여러 개(같은 카드사의 카드
+  // 두 장)가 한 결제수단으로 모이면, 기준일·할부·반복 거래·기존 건수를 같이 나눠 써야
+  // 한 거래를 두 번 건너뛰거나 두 번 넣지 않는다. 건수는 원래 뱅크샐러드 결제수단에 센다.
+  const byPm = new Map();
   for (const { summary, rows } of byMethod.values()) {
     if (!summary.paymentMethodId) continue;
-    const pmId = summary.paymentMethodId;
+    if (!byPm.has(summary.paymentMethodId)) byPm.set(summary.paymentMethodId, []);
+    byPm.get(summary.paymentMethodId).push(...rows);
+  }
+  const summaryOf = (r) => byMethod.get(r.method).summary;
+
+  for (const [pmId, rows] of byPm) {
+    const cutoff = ref.cutoffStmt.get(pmId).d || null;
 
     // 기준일 **이전** 은 이미 앱에 있는 기간이다. 기준일 당일은 일부만 들어 있을 수
     // 있어 아래 개수 기준 중복 판정에 맡긴다.
     const live = [];
     for (const r of rows) {
-      if (summary.cutoff && r.date < summary.cutoff) summary.skipped.before_cutoff++;
+      if (cutoff && r.date < cutoff) summaryOf(r).skipped.before_cutoff++;
       else live.push(r);
     }
 
     const paired = pairRefunds(live);
-    summary.skipped.refund_pair += paired.size;
+    for (const r of paired) summaryOf(r).skipped.refund_pair++;
 
     const installments = ref.installmentsStmt.all(pmId);
     const usedInstallments = new Set();
@@ -293,6 +306,7 @@ function planImport(parsed, overrides = {}) {
       a.date === b.date ? a.line - b.line : (a.date < b.date ? -1 : 1));
 
     for (const r of ordered) {
+      const summary = summaryOf(r);
       const amount = -r.rawAmount; // 지출 → 양수, 환불 → 음수
       if (amount > 0) {
         const inst = installments.find((i) =>
@@ -339,6 +353,7 @@ function planImport(parsed, overrides = {}) {
     summary: {
       expenseRows: parsed.expenses.length,
       otherTypeRows: parsed.otherTypes || 0,
+      zeroAmountRows: parsed.zeroAmount || 0,
       invalid: parsed.invalid || [],
       methods: methods.filter((m) => m.paymentMethodId),
       unmapped,
