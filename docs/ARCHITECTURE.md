@@ -78,9 +78,9 @@ CSS 에서 사라진다.
 
 `AdvisorHeadroomCard` · `AdvisorNetWorthTable` · `AdvisorProjectionChart` · `AnchorNav` · `BottomTabBar` · `CardBenefitCapsFields` · `CardBenefitConditionFields` · `CardBenefitSection` · `CardEstimateHint` · `CardInventorySection` · `CardOverseasSection` · `CardPolicySection` · `CardProductSection` · `CardRemapSection` · `CardTierSection` · `CashFlowBars` · `CashFlowSankey` · `CatchupNotice` · `CategoryBadge` · `CategorySpendSection` · `CommandPalette` · `ConfirmProvider` · `CsvInvalidRows` · `DataIntegritySection` · `DebtInterestProjection` · `DebtRateHistory` · `DerivedBadge` · `DerivedTransactions` · `DuplicateCandidates` · `EmptyState` · `ErrorBoundary` · `HeatmapCardPicker` · `HeatmapPeriodPicker` · `Icon` · `InstallmentBillingHint` · `InstallmentMonthsPicker` · `InstallmentRegenerate` · `LoadError` · `Modal` · `MonthCalendarGrid` · `PeriodFilter` · `ReactivateRuleDialog` · `RetentionNotice` · `SavingsGoalBar` · `SpendHeatmap` · `ThresholdExclusionSection` · `TransactionCalendar` · `TransactionForm` · `TransactionList` · `TrustPanel` · `UndoSnackbar` · `WelcomeFlow` · `WelcomeGate` · `YearHeatmap`
 
-### 마이그레이션 (36개)
+### 마이그레이션 (37개)
 
-최신: `036-anomaly-dismissals`
+최신: `037-normalize-import-origin`
 
 
 <!-- inventory:end -->
