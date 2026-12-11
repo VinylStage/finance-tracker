@@ -25,6 +25,12 @@
 // - 간편결제는 연결된 카드 결제와 같은 돈이 두 줄로 나온다. 카드가 아닌 결제수단(유형이
 //   신용·체크가 아닌 것)으로 매핑된 행은 같은 날·같은 금액의 카드 결제가 파일이나 앱에
 //   있으면 넣지 않는다(paid_by_card).
+// - 간편결제로 산 카드 할부는 회차가 간편결제 쪽 행으로 찍힌다. 카드가 아닌 결제수단의 행은
+//   자기 결제수단의 할부에 더해 카드 결제수단에 등록된 할부도 같은 규칙으로 본다(#820).
+//   할부 한 건의 달별 회차는 결제수단과 상관없이 한 번만 쓴다.
+// - 부분 취소된 할부·할부 전환처럼 규칙으로 맞출 수 없는 행은 로컬 매핑 파일의 exclude
+//   목록(날짜, 파일 금액 그대로, 선택: 결제수단·내용)으로 하나씩 뺀다(#820). 환불 짝짓기보다
+//   먼저 적용하고, 어떤 행에도 안 맞은 항목은 excludeUnmatched 로 돌려준다.
 //
 // 이 서비스는 계획만 세우고(planImport) 쓰기는 applyPlan 한 곳에서 한다.
 // 미리보기와 실행이 같은 계획을 쓰므로 건수가 어긋나지 않는다.
@@ -45,7 +51,7 @@ const GENERIC_CARD_KEYS = new Set(['신용', '체크']);
 const REFUND_LOOKBACK_DAYS = 90;
 const CARD_TYPES = new Set(['신용', '체크']);
 
-const SKIP_REASONS = ['before_since', 'refund_pair', 'refund_unpaired', 'installment', 'recurring', 'duplicate', 'paid_by_card'];
+const SKIP_REASONS = ['before_since', 'excluded', 'refund_pair', 'refund_unpaired', 'installment', 'recurring', 'duplicate', 'paid_by_card'];
 
 function cellText(v) {
   return v == null ? '' : String(v).trim();
@@ -263,9 +269,10 @@ function loadReference() {
     existingStmt: db.prepare(
       "SELECT id, date, amount, COALESCE(origin, 'manual') AS origin FROM transactions WHERE payment_method_id = ? AND date BETWEEN ? AND ?"
     ),
-    installmentsStmt: db.prepare(
-      'SELECT id, purchase_date, total_amount, months, monthly_amount, fee_per_month, start_billing_month FROM installments WHERE payment_method_id = ?'
-    ),
+    installments: db.prepare(`
+      SELECT i.id, i.purchase_date, i.total_amount, i.months, i.monthly_amount, i.fee_per_month, i.start_billing_month,
+             i.payment_method_id, p.type AS pm_type
+      FROM installments i LEFT JOIN payment_methods p ON p.id = i.payment_method_id`).all(),
     cardTxCountStmt: db.prepare(`
       SELECT COUNT(*) AS c FROM transactions t JOIN payment_methods p ON p.id = t.payment_method_id
       WHERE t.date = ? AND t.amount = ? AND p.type IN ('신용', '체크')`),
@@ -307,13 +314,43 @@ function takeInstallment(installments, used, r, amount) {
   return null;
 }
 
+// 매핑 파일의 exclude 목록을 검사한다. 틀린 항목을 조용히 무시하면 빼려던 행이 들어간다.
+function normalizeExclude(list) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw new UserInputError('banksalad-mapping.json 의 exclude 는 배열이어야 합니다.');
+  return list.map((e, index) => {
+    const ok = e && typeof e === 'object' && toIsoDate(e.date) === e.date && Number.isInteger(e.amount)
+      && (e.method === undefined || typeof e.method === 'string')
+      && (e.merchant === undefined || typeof e.merchant === 'string');
+    if (!ok) {
+      throw new UserInputError(`banksalad-mapping.json 의 exclude ${index + 1}번째 항목이 잘못됐습니다. {"date": "YYYY-MM-DD", "amount": 파일 금액(정수, 부호 포함)} 형식이어야 합니다.`);
+    }
+    return { index, date: e.date, amount: e.amount, method: e.method, merchant: e.merchant };
+  });
+}
+
+// exclude 항목 하나가 행 하나를 뺀다. 파일 순서대로 앞선 행부터 쓴다.
+function applyExclude(rows, entries) {
+  const excluded = new Set();
+  const unmatched = [];
+  for (const e of entries) {
+    const hit = rows.find((r) => !excluded.has(r) && r.date === e.date && r.rawAmount === e.amount
+      && (e.method === undefined || r.method === e.method)
+      && (e.merchant === undefined || r.merchant === e.merchant));
+    if (hit) excluded.add(hit);
+    else unmatched.push(e);
+  }
+  return { excluded, unmatched };
+}
+
 /**
  * 파싱된 지출 행 → 넣을 행과 결제수단별 요약. DB 를 바꾸지 않는다.
  * @param {{expenses: object[]}} parsed
- * @param {{paymentMethods?: object, categories?: object}} overrides 로컬 매핑 파일 내용
+ * @param {{paymentMethods?: object, categories?: object, exclude?: object[]}} overrides 로컬 매핑 파일 내용
  * @param {{since?: string}} options since(YYYY-MM-DD) 이전 행은 넣지 않는다
  */
 function planImport(parsed, overrides = {}, options = {}) {
+  const exclude = normalizeExclude(overrides.exclude);
   const ref = loadReference();
   const since = options.since || null;
   const byMethod = new Map();
@@ -340,23 +377,29 @@ function planImport(parsed, overrides = {}, options = {}) {
     }
   }
 
-  const paired = pairRefunds(live);
+  const { excluded, unmatched: excludeUnmatched } = applyExclude(live, exclude);
+  for (const r of excluded) summaryOf(r).skipped.excluded++;
+  const remaining = live.filter((r) => !excluded.has(r));
+
+  const paired = pairRefunds(remaining);
   for (const r of paired) summaryOf(r).skipped.refund_pair++;
 
   // 간편결제 대조용: 파일 안 카드 결제의 (날짜, 금액)별 개수.
   const fileCardCount = new Map();
-  for (const r of live) {
+  for (const r of remaining) {
     if (r.rawAmount < 0 && CARD_TYPES.has(r.pmType)) {
       const k = `${r.date}|${-r.rawAmount}`;
       fileCardCount.set(k, (fileCardCount.get(k) || 0) + 1);
     }
   }
   const crossUsed = new Map();
+  // 할부 회차는 결제수단을 가리지 않고 한 번만 쓴다(카드 행·간편결제 행이 같은 회차를 두 번 지우지 않게).
+  const usedInstallments = new Set();
 
   // 카드 결제수단을 먼저 판정한다. 간편결제 행이 카드 결제와 겹치는지 볼 때 카드 쪽은
   // 이미 정해져 있어야 한다.
   const byPm = new Map();
-  for (const r of live) {
+  for (const r of remaining) {
     if (paired.has(r)) continue;
     if (!byPm.has(r.pmId)) byPm.set(r.pmId, []);
     byPm.get(r.pmId).push(r);
@@ -374,8 +417,11 @@ function planImport(parsed, overrides = {}, options = {}) {
     const maxDate = shiftDays(rows[rows.length - 1].date, RECURRING_WINDOW_DAYS);
     const existing = ref.existingStmt.all(pmId, minDate, maxDate);
     const usedExisting = new Set();
-    const installments = ref.installmentsStmt.all(pmId);
-    const usedInstallments = new Set();
+    // 카드가 아닌 결제수단(간편결제)은 카드에 등록된 할부도 본다. 자기 결제수단 할부를 먼저.
+    const installments = [
+      ...ref.installments.filter((i) => i.payment_method_id === pmId),
+      ...(isCard ? [] : ref.installments.filter((i) => i.payment_method_id !== pmId && CARD_TYPES.has(i.pm_type))),
+    ];
 
     for (const r of rows) {
       const summary = summaryOf(r);
@@ -444,6 +490,7 @@ function planImport(parsed, overrides = {}, options = {}) {
       methods: methods.filter((m) => m.paymentMethodId),
       unmapped,
       unpairedRefunds,
+      excludeUnmatched,
       totals,
     },
   };
@@ -474,6 +521,6 @@ function applyPlan(plan) {
 
 module.exports = {
   parseBanksalad, planImport, applyPlan,
-  resolveMethod, cardKey, toIsoDate, toAmount, pairRefunds,
+  resolveMethod, cardKey, toIsoDate, toAmount, pairRefunds, normalizeExclude,
   SHEET_NAME, RECURRING_WINDOW_DAYS,
 };
