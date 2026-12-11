@@ -10,8 +10,8 @@ const budgetLib = require('./budget');
 //
 // - 응답은 툴마다 필드를 골라 만든다. API 응답을 그대로 넘기지 않는다.
 //   승인번호(approval_number) 같은 필드가 신뢰 경계 밖으로 새지 않게 하려는 것이다.
-// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 지금은 전월실적
-//   제외 토글(#742) 하나다.
+// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 쓰기 툴 목록은
+//   test/mcpBridge.test.js B-4 가 고정한다.
 // - 계산만 하는 POST(할부 청구 미리보기)는 쓰기가 아니다. DB 를 바꾸지 않으므로
 //   write: false 로 두고 플래그 없이 허용한다(#743).
 
@@ -466,6 +466,42 @@ function rankingOf(rows, thresholdById, texts, benefitMonth) {
       caveats: e.caveats,
     };
   });
+}
+
+// 이상 결제(#749). 근거의 금액 필드만 won() 으로 바꾼다. 비율·횟수는 숫자 그대로 둔다.
+const ANOMALY_KINDS = ['amount_spike', 'new_merchant_large', 'price_change', 'same_day_duplicate'];
+const ANOMALY_MONEY = ['median', 'thisAmount', 'threshold', 'before', 'after', 'amount'];
+const ANOMALY_DUPLICATES_MAX = 20;
+
+function projectAnomaly(a) {
+  const evidence = {};
+  for (const [k, v] of Object.entries(a.evidence || {})) evidence[k] = ANOMALY_MONEY.includes(k) ? won(v) : v;
+  return {
+    kind: a.kind,
+    key: a.key,
+    transactionIds: a.transactionIds,
+    merchant: a.merchant,
+    date: a.date,
+    severity: a.severity,
+    explanation: a.explanation,
+    evidence,
+    dismissed: Boolean(a.dismissed),
+  };
+}
+
+// 할부 중복 후보. 메모·승인번호는 내보내지 않는다.
+function projectInstallmentDuplicate(c) {
+  const t = c.transaction || {};
+  return {
+    transactionId: t.id,
+    date: t.date,
+    amount: won(t.amount),
+    merchant: t.merchant,
+    confidence: c.confidence,
+    installmentId: c.installment_id,
+    matchedOn: c.matched_on,
+    daysApart: c.days_apart,
+  };
 }
 
 // ── 거래·카테고리 쓰기(#741) ──
@@ -1949,6 +1985,77 @@ const TOOLS = [
         actionId: res.action_id,
         undo: res.action_id ? '되돌리려면 화면의 되돌리기 또는 이 actionId 로 실행취소한다.' : null,
       };
+    },
+  },
+  {
+    name: 'ft_list_anomalies',
+    title: '평소와 다른 결제',
+    description: '평소와 다른 결제를 모아 보여준다: 같은 가맹점 이전 결제 중앙값의 3배 이상(amount_spike), 처음 보는 가맹점의 200,000원 이상 결제(new_merchant_large), 같은 금액 3회 뒤 금액 변경(price_change, 구독료 인상 등), 같은 날·금액·가맹점 2건 이상(same_day_duplicate). 할부 중복 후보와 데이터 무결성 문제 건수도 함께 준다. 사기 탐지가 아니라 이 기기에 기록된 거래 기준의 «평소와 다름» 이다. 판단은 사용자에게 맡기고, 정상이라고 하면 ft_dismiss_anomaly 로 기록한다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { ...YMD, description: '이 날짜부터의 결제를 본다(비교 이력은 그 앞도 쓴다)' },
+        to: YMD,
+        kinds: { type: 'array', items: { type: 'string', enum: ANOMALY_KINDS }, uniqueItems: true, minItems: 1 },
+        includeDismissed: { type: 'boolean', description: '«정상» 처리한 것도 보여줄지. 기본 false' },
+        includeOtherChecks: { type: 'boolean', description: '할부 중복 후보·무결성 검사를 같이 볼지. 기본 true' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/anomalies${query({
+        from: args.from, to: args.to, kinds: args.kinds, include_dismissed: args.includeDismissed ? 1 : undefined,
+      })}`);
+      const out = {
+        generatedAt: generatedAt(),
+        basis: '지출 거래 중 사용자가 직접 넣은 것만 본다(할부 회차·반복 생성·이자 파생 제외). 수입은 보지 않는다.',
+        anomalies: (res.data || []).map(projectAnomaly),
+        dismissedCount: res.dismissedCount || 0,
+      };
+      if (args.includeOtherChecks === false) return out;
+      const [dup, integrity] = await Promise.all([
+        client.get('/api/installments/duplicates'),
+        client.get('/api/data-integrity'),
+      ]);
+      const dups = dup.data || [];
+      out.installmentDuplicates = {
+        count: dups.length,
+        totalAmount: won(dup.total_amount),
+        dayWindow: dup.day_window,
+        items: dups.slice(0, ANOMALY_DUPLICATES_MAX).map(projectInstallmentDuplicate),
+        truncated: dups.length > ANOMALY_DUPLICATES_MAX,
+      };
+      // 무결성 검사는 이름과 건수만 낸다. 표본에는 승인번호가 섞여 있다.
+      out.integrityIssues = (integrity.checks || []).filter((c) => c.count > 0).map((c) => ({ name: c.name, count: c.count }));
+      return out;
+    },
+  },
+  {
+    name: 'ft_dismiss_anomaly',
+    title: '이상 결제 «정상» 처리',
+    description: 'ft_list_anomalies 의 항목을 «정상» 으로 기록해 다음부터 목록에서 뺀다(restore=true 면 되돌린다). kind 와 key 는 목록에 나온 값을 그대로 준다. 거래 자체는 바꾸지 않는다. 감사 로그에 mcp 로 남는다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ANOMALY_KINDS },
+        key: { type: 'string', minLength: 1, maxLength: 500 },
+        reason: { type: 'string', maxLength: 200, description: '정상이라고 본 이유(선택)' },
+        restore: { type: 'boolean', description: 'true 면 «정상» 처리를 되돌린다' },
+      },
+      required: ['kind', 'key'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      if (args.restore) {
+        const r = await client.post('/api/anomalies/restore', { kind: args.kind, key: args.key });
+        return { kind: args.kind, key: args.key, dismissed: false, changed: r.restored > 0 };
+      }
+      const r = await client.post('/api/anomalies/dismiss', { kind: args.kind, key: args.key, reason: args.reason || null });
+      return { kind: args.kind, key: args.key, dismissed: true, changed: r.created > 0 };
     },
   },
   {
