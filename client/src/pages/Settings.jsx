@@ -1157,7 +1157,7 @@ function CardImportSection() {
   return (
     <div className="bg-surface shadow-card rounded-card border border-line p-5 space-y-4">
       <h2 className="text-sm font-semibold text-body">카드사 엑셀 임포트</h2>
-      <p className="text-xs text-caption">카드사 홈페이지에서 내려받은 이용내역 파일을 업로드하면 거래내역으로 자동 등록됩니다. 여러 파일을 한 번에 선택할 수 있습니다. (농협·롯데·삼성·하나·현대)</p>
+      <p className="text-xs text-caption">카드사 홈페이지에서 내려받은 이용내역 파일을 업로드하면 거래내역으로 자동 등록됩니다. 여러 파일을 한 번에 선택할 수 있습니다. (농협·롯데·삼성·하나·현대·신한)</p>
       <div className="flex flex-wrap gap-3 items-center">
         <label className="cursor-pointer bg-brand-tint hover:bg-brand-tint border border-brand-tint text-brand-text text-sm px-4 py-2 rounded-control transition-colors">
           파일 선택 (여러 개 가능)
