@@ -6,7 +6,7 @@ const { asInt, missingFields, numericBody, requireIdParam } = require('../utils/
 // :id 형식은 한 곳에서 본다(#734).
 router.param('id', requireIdParam);
 const { isRealDate } = require('../utils/period');
-const { pad2, localYearMonth } = require('../utils/date');
+const { pad2, localYearMonth, monthBounds } = require('../utils/date');
 const { serverError, errMsg } = require('../utils/errors');
 const { PAYMENT_STYLES, RECURRING_FREQS } = require('../constants');
 const {
@@ -310,21 +310,27 @@ router.get('/', (req, res) => {
 });
 
 // GET /api/recurring-rules/due?month=YYYY-MM — 이번 달(기본값) 확인 대상 목록
+//
+// 그 달에 유효한 규칙만 낸다(#837). 규칙을 «10월까지 / 12월부터» 처럼 기간으로 나눠 두면
+// 끝난 규칙과 새 규칙이 둘 다 켜져 있는데, 둘 다 내면 같은 고정비가 두 번 보인다.
 router.get('/due', (req, res) => {
   try {
     const yearMonth = req.query.month || localYearMonth();
     if (!isRealMonth(yearMonth)) return res.status(400).json({ error: '월 형식이 올바르지 않습니다. 2026-07 처럼 입력해 주세요.' });
+    const [start, endExclusive] = monthBounds(yearMonth);
     const rows = db.prepare(`
       SELECT r.*, c.name AS category_name, p.name AS payment_method_name
       FROM recurring_rules r
       LEFT JOIN categories c ON r.category_id = c.id
       LEFT JOIN payment_methods p ON r.payment_method_id = p.id
       WHERE r.is_active = 1
+        AND (r.starts_on IS NULL OR r.starts_on < @endExclusive)
+        AND (r.ends_on IS NULL OR r.ends_on >= @start)
         AND NOT EXISTS (
-          SELECT 1 FROM recurring_rule_months m WHERE m.rule_id = r.id AND m.year_month = ?
+          SELECT 1 FROM recurring_rule_months m WHERE m.rule_id = r.id AND m.year_month = @yearMonth
         )
       ORDER BY r.day_of_month, r.merchant
-    `).all(yearMonth);
+    `).all({ yearMonth, start, endExclusive });
     res.json({ month: yearMonth, data: rows });
   } catch (e) {
     serverError(res, e, 'recurringRules');
