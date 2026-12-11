@@ -1438,7 +1438,7 @@
 
 ### GET /api/audit/log
 - **요청 파라미터**:
-  - `actor` (query, optional): `user` / `system` / `import` / `all`
+  - `actor` (query, optional): `user` / `mcp` / `system` / `import` / `all`
   - `limit` / `offset` (query, optional)
 - **응답 스키마**: `{ "data": [ audit_log 행 ], "total": "number" }`
 - **비고**: 화면 기본값은 `user` 다. 조회마다 도는 시스템 스윕(#205)을 섞으면 목록을
