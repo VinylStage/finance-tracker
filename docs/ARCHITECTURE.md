@@ -212,6 +212,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
   때만 이 헤더를 믿고 `actor='mcp'` 로 기록한다. 실행취소는 `user`·`mcp` 를 되돌린다
 - 응답은 툴마다 필드를 골라 만든다. 카드 승인번호와 부채 메모는 어떤 툴도 내보내지 않는다
 - 계산만 하는 POST(`/api/installments/billing-estimate`)는 쓰기가 아니라서 읽기 툴로 연다(#743)
+- 카드 혜택 요약(`mcp/benefitSummary.js`)은 `rule_json` 해석을 `src/services/benefitRules` 에서
+  그대로 가져온다. DB 를 열지 않는 순수 모듈이라 경계 안이고, 요약과 앱 계산이 같은 해석을 쓴다(#742)
+- 쓰기 툴은 지금 `ft_toggle_threshold_exclusion`(전월실적 제외 토글) 하나다(#742)
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
