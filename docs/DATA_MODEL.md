@@ -97,7 +97,7 @@ dismissed_at` 이라고 적어 뒀는데, **셋 다 실제와 달랐다.** 실�
 
 | 컬럼 | 의미 |
 |---|---|
-| `origin` | `manual` / `installment` / `revolving` / `debt_interest` / `debt_repayment` |
+| `origin` | `manual` / `installment` / `revolving` / `debt_interest` / `debt_repayment` / `recurring`. 직접 입력과 모든 임포트(CSV·카드·뱅크샐러드)는 `manual` 이다. 예전 임포트가 남긴 `import` 는 마이그레이션 037 이 `manual` 로 바꿨다(#841) |
 | `origin_ref_table` | 원본 테이블명 (`installments`, `revolving_history`, `debt_interest_log`, `debt_repayments`) |
 | `origin_ref_id` | 원본 행 id |
 | `origin_seq` | 할부 회차 번호. 할부에만 값이 있다 |
