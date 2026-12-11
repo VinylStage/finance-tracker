@@ -1658,6 +1658,54 @@
   `starts_on` 을 API 에서 선택으로 둔 이유는 생략한 기존 호출을 400 으로 만들면 이미
   있는 경로가 깨지기 때문이다. 화면은 필수로 받는다.
 
+## banksaladImport.js
+
+뱅크샐러드 「가계부 내역」 엑셀의 **카드 지출**을 거래로 넣는다(#816). 판정은
+`services/banksaladImport` 가 하고, 미리보기와 실행이 같은 계획(`planImport`)을 쓴다.
+쓰기는 한 트랜잭션이고 `actor` 는 `import` 다(#298).
+
+뱅크샐러드 형식에는 승인번호와 할부 정보가 없어 카드 임포트와 판정이 다르다.
+
+- `타입=지출` 행만 읽는다. 수입·이체는 개수만 센다(`otherTypeRows`).
+- 결제수단 → `payment_methods`: 이름이 `○○카드` 인 결제수단에서 `○○` 를 키워드로 삼아,
+  `카드` 가 들어간 뱅크샐러드 결제수단 이름에 **하나만** 들어 있으면 붙인다. `신용카드`·`체크카드`
+  (기본 분류값)는 키워드가 되지 않는다. 못 붙인 것은 넣지 않고 `unmapped` 로 알린다.
+- 덮어쓰기: DB 옆 `banksalad-mapping.json`(기본 `data/`, gitignore 대상. 경로는 `BANKSALAD_MAPPING_PATH`
+  로 바꿀 수 있다). `{ "paymentMethods": { "<뱅크샐러드 결제수단>": "<결제수단 이름>" | null },
+  "categories": { "<대분류>/<소분류>" | "<대분류>": { "major_type", "name" } } }`. `null` 은 넣지 않음.
+  개인 카드 이름이 들어가므로 저장소에 두지 않는다.
+- 결제수단별 기준일 = 그 결제수단의 `origin='manual'` 거래 중 가장 늦은 날짜. 기준일 **이전** 행은
+  `before_cutoff`. 기준일 당일부터는 아래 판정을 거친다.
+- 환불(지출인데 양수 금액)은 같은 파일·같은 결제수단·같은 금액의 가장 가까운 앞선 결제와 짝지어
+  둘 다 넣지 않는다(`refund_pair`). 짝이 없으면 음수 금액으로 넣는다.
+- 등록된 할부와 (결제수단, 구매일, 총액)이 맞으면 `installment`.
+- `origin='recurring'` 거래와 결제수단·금액이 같고 날짜가 ±3일 안이면 `recurring`(한 거래에 한 행).
+- (날짜, 금액, 결제수단)이 같은 기존 거래 **개수만큼** `duplicate`.
+- 분류: 덮어쓰기 → 소분류·대분류와 이름이 같은 카테고리가 하나뿐이면 그것 → 없으면 `미분류`.
+  뱅크샐러드 분류는 메모(`뱅크샐러드: 대분류>소분류`)에 남긴다. 결제방식은 `일시불`.
+
+### POST /api/banksalad-import
+- **요청**: `multipart/form-data`, 필드 `file` (`.xlsx`/`.xls`, 10MB)
+- **요청 파라미터**: `preview` (query) — `true` 면 DB 를 바꾸지 않는다
+- **응답 스키마**:
+  ```
+  {
+    "preview": "boolean",
+    "imported": "number (실행일 때만)",
+    "expenseRows": "number", "otherTypeRows": "number",
+    "invalid": [{ "line": "number", "reason": "날짜 | 금액 | 결제수단" }],
+    "methods": [{ "method": "string", "paymentMethod": "string", "paymentMethodId": "number",
+                  "mapping": "keyword | override", "cutoff": "YYYY-MM-DD | null",
+                  "rows": "number", "new": "number", "newAmount": "number", "refunds": "number",
+                  "skipped": { "before_cutoff", "refund_pair", "installment", "recurring", "duplicate" } }],
+    "unmapped": [{ "method": "string", "rows": "number",
+                   "reason": "not_card | no_match | ambiguous | excluded | override_not_found" }],
+    "totals": { "new": "number", "newAmount": "number", "categorized": "number" }
+  }
+  ```
+- **비고**: 시트 `가계부 내역` 이 없거나 열 제목(날짜·타입·금액·결제수단)을 못 찾으면 400.
+  매핑 파일이 JSON 이 아니면 400. `invalid` 에는 가맹점명을 넣지 않는다.
+
 ## cardImport.js
 
 카드사 이용내역 엑셀을 거래로 넣는다(#34, #102). 파싱은 `services/cardImport` 가 하고
