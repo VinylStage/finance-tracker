@@ -1,12 +1,13 @@
 'use strict';
 const { won } = require('./format');
+const { summarizeBenefit } = require('./benefitSummary');
 
 // 툴 정의(ADR 0011).
 //
 // - 응답은 툴마다 필드를 골라 만든다. API 응답을 그대로 넘기지 않는다.
 //   승인번호(approval_number) 같은 필드가 신뢰 경계 밖으로 새지 않게 하려는 것이다.
-// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 이 이슈에는 아직
-//   쓰기 툴이 없지만, 게이트는 지금 만들어 둔다.
+// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 지금은 전월실적
+//   제외 토글(#742) 하나다.
 // - 계산만 하는 POST(할부 청구 미리보기)는 쓰기가 아니다. DB 를 바꾸지 않으므로
 //   write: false 로 두고 플래그 없이 허용한다(#743).
 
@@ -184,6 +185,75 @@ const FILTER_PROPS = {
   maxAmount: { type: 'integer' },
   paymentMethodId: ID,
 };
+
+// ── 카드 전략(#742) ──
+// 전월실적은 달력월, 청구는 결제일·마감일 기준이다(#398). 섞으면 판정이 뒤집힌다.
+const PERIOD_NOTE = '전월실적 기간은 전월 1일~말일(달력월)이다. 카드값이 청구되는 기간(결제일·마감일 기준)과 다르므로 섞지 않는다.';
+const THRESHOLD_ASSUMPTION = '전월실적은 카드사가 실적에서 빼는 결제(세금·공과금·상품권 등)를 반영하지 못해 실제보다 크게 잡힐 수 있다.';
+const CARD_TX_LIMIT = 100;
+const MISSED_TOP = 20;
+const COMPARISON_REASONS = {
+  'single-card': '비교할 활성 카드가 2장 미만이다.',
+  'no-eligible-transactions': '기간 안에 비교할 결제가 없다.',
+  'card-product-unknown': '기간 안의 카드 결제가 어느 카드 상품인지 정해지지 않았다.',
+};
+
+function nextMonth(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+}
+
+function projectPeriod(p) {
+  return p ? { from: p.start, to: p.end } : null;
+}
+
+function projectTier(t) {
+  if (!t) return null;
+  return {
+    id: t.id ?? null,
+    label: t.label ?? null,
+    minSpend: won(t.min_spend),
+    rate: t.rate ?? null,
+    monthlyCap: t.monthly_cap === null || t.monthly_cap === undefined ? null : won(t.monthly_cap),
+  };
+}
+
+function projectThreshold(r) {
+  return {
+    cardProductId: r.cardProductId,
+    issuer: r.issuer,
+    productName: r.productName,
+    isActive: Boolean(r.isActive),
+    spend: won(r.spend),
+    countedTransactions: r.counted,
+    excludedCounts: r.excluded || null,
+    required: r.threshold === null || r.threshold === undefined ? null : won(r.threshold),
+    met: Boolean(r.met),
+    remainingToMeet: won(r.met ? 0 : r.shortfall),
+    tier: projectTier(r.tier),
+    nextTier: projectTier(r.nextTier),
+    toNextTier: won(r.toNextTier),
+    estimated: r.estimated !== false,
+  };
+}
+
+// 카드 1장이면 «이게 최선» 이라고 말할 근거가 없다. 동률·0원도 고르지 않는다.
+function recommendationOf(cards, comparable) {
+  if (!comparable) {
+    return { recommendation: null, recommendationNote: '비교할 활성 카드가 2장 미만이라 어느 카드가 낫다고 말할 수 없다.' };
+  }
+  const [first, second] = cards;
+  if (!first || first.benefit.value <= 0) {
+    return { recommendation: null, recommendationNote: '어느 카드도 이 결제에 혜택이 없다고 추정된다.' };
+  }
+  if (second && second.benefit.value === first.benefit.value) {
+    return { recommendation: null, recommendationNote: '혜택이 가장 큰 카드가 둘 이상이라 하나를 고르지 않는다.' };
+  }
+  return {
+    recommendation: { cardProductId: first.cardProductId, card: `${first.issuer} ${first.productName}`, benefit: first.benefit },
+    recommendationNote: '추정 혜택이 가장 큰 카드다. 한도·실적 추정이 틀리면 순위가 바뀔 수 있다.',
+  };
+}
 
 const TOOLS = [
   {
@@ -594,6 +664,285 @@ const TOOLS = [
         basis: EXPENSE_BASIS,
         merchants: ((res && res.data) || []).map((r) => ({ merchant: r.merchant, total: won(r.total), count: r.count })),
       };
+    },
+  },
+  {
+    name: 'ft_card_thresholds',
+    title: '카드 전월실적 현황',
+    description: '카드마다 전월실적 산정 기간(전월 1일~말일)의 실적 금액·조건·충족 여부·남은 금액·실적 구간을 돌려준다. 실적 기간은 달력월이고 청구(결제일) 기간과 다르다 — 청구월은 ft_card_billing. 더 안 쓰는 카드도 isActive=false 로 남는다.',
+    inputSchema: {
+      type: 'object',
+      properties: { asOf: { ...YMD, description: '기준일. 없으면 오늘. 이 날이 든 달의 혜택 자격을 전월 실적으로 판정한다' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/card-strategy/thresholds${query({ asOf: args.asOf })}`);
+      const rows = (res && res.data) || [];
+      const asOf = (res && res.asOf) || args.asOf || null;
+      return {
+        asOf,
+        benefitMonth: asOf ? asOf.slice(0, 7) : null,
+        thresholdPeriod: rows.length ? projectPeriod(rows[0].period) : null,
+        generatedAt: generatedAt(),
+        cards: rows.map(projectThreshold),
+        assumptions: [THRESHOLD_ASSUMPTION, PERIOD_NOTE],
+      };
+    },
+  },
+  {
+    name: 'ft_card_threshold_transactions',
+    title: '전월실적에 잡힌 거래',
+    description: `전월실적 산정 기간에 카드별로 실적에 잡힌 거래와 사용자가 실적에서 뺀 거래(excluded)를 돌려준다. 수입·할부금 같은 파생 거래는 처음부터 빠져 있다. 카드마다 최대 ${CARD_TX_LIMIT}건.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cardProductId: { ...ID, description: '이 카드만. ft_card_thresholds 의 cardProductId' },
+        asOf: { ...YMD, description: '기준일. 없으면 오늘' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/card-strategy/threshold-transactions${query({ asOf: args.asOf })}`);
+      let rows = (res && res.data) || [];
+      if (args.cardProductId) {
+        rows = rows.filter((r) => r.cardProductId === args.cardProductId);
+        if (!rows.length) throw new Error(`카드 상품을 찾을 수 없습니다: ${args.cardProductId}`);
+      }
+      return {
+        asOf: (res && res.asOf) || args.asOf || null,
+        thresholdPeriod: projectPeriod(res && res.period),
+        generatedAt: generatedAt(),
+        cards: rows.map((r) => {
+          const txs = r.transactions || [];
+          return {
+            cardProductId: r.cardProductId,
+            issuer: r.issuer,
+            productName: r.productName,
+            countedTotal: won(r.countedTotal),
+            transactionCount: txs.length,
+            excludedCount: txs.filter((t) => t.excluded).length,
+            truncated: txs.length > CARD_TX_LIMIT,
+            transactions: txs.slice(0, CARD_TX_LIMIT).map((t) => ({
+              id: t.id, date: t.date, merchant: t.merchant, amount: won(t.amount), excluded: Boolean(t.excluded),
+            })),
+          };
+        }),
+        note: '실적에서 빼거나 다시 넣으려면 ft_toggle_threshold_exclusion(쓰기 허용 시)을 쓴다.',
+      };
+    },
+  },
+  {
+    name: 'ft_card_benefits',
+    title: '카드 혜택 목록',
+    description: '카드 상품 하나의 혜택 줄(대상 분류·가맹점·요율/정액·조건)과 실적 구간을 돌려준다. 각 줄의 summary 는 규칙을 풀어 쓴 문장이고, 한도는 항목 한도와 카드 월 통합 한도 두 층으로 나눠 싣는다.',
+    inputSchema: {
+      type: 'object',
+      properties: { cardProductId: { ...ID, description: 'ft_card_thresholds 또는 ft_list_payment_methods 의 카드 상품 id' } },
+      required: ['cardProductId'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const id = Number(args.cardProductId);
+      const products = await client.get('/api/card-products?include_inactive=1');
+      const card = ((products && products.data) || []).find((p) => p.id === id);
+      if (!card) throw new Error(`카드 상품을 찾을 수 없습니다: ${id}`);
+      const tiersRes = await client.get(`/api/card-strategy/tiers/${id}`);
+      const tiers = (tiersRes && tiersRes.data) || [];
+      const benefitsRes = await client.get(`/api/card-benefits${query({ card_product_id: id })}`);
+      return {
+        card: {
+          id: card.id,
+          issuer: card.issuer,
+          productName: card.product_name,
+          isActive: card.is_active === undefined ? true : card.is_active === 1,
+          prevMonthThreshold: card.prev_month_threshold ? won(card.prev_month_threshold) : null,
+        },
+        thresholdTiers: tiers.map(projectTier),
+        benefits: ((benefitsRes && benefitsRes.data) || []).map((b) => summarizeBenefit(b, tiers)),
+        notes: [
+          '실적 구간이 있으면 이번 달에 걸리는 구간은 전월 실적으로 정해진다(ft_card_thresholds 의 tier).',
+          '이 목록은 카드사 약관을 사용자가 옮겨 적은 것이다. 약관이 바뀌었으면 다를 수 있다.',
+        ],
+      };
+    },
+  },
+  {
+    name: 'ft_estimate_card_benefit',
+    title: '결제 전 카드별 혜택 추정',
+    description: '지금 이 금액을 결제하면 카드마다 혜택이 얼마인지 추정해 큰 순서로 돌려준다. 이번 달 이미 받은 몫과 한도, 전월실적 충족 여부를 반영한다. 추정값이다. 비교할 활성 카드가 2장 미만이면 recommendation 은 null 이다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        amount: { type: 'integer', minimum: 1, description: '결제 금액(원)' },
+        categoryId: { ...ID, description: 'ft_list_categories 의 id' },
+        merchant: { type: 'string', description: '가맹점 이름' },
+        paymentStyle: { type: 'string', enum: ['일시불', '할부', '리볼빙'], description: '결제방식. 없으면 결제방식 조건이 붙은 혜택은 빠진다' },
+        isOverseas: { type: 'boolean', description: '해외결제인가. 없으면 국내' },
+        asOf: { ...YMD, description: '결제일. 없으면 오늘' },
+      },
+      required: ['amount'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/card-strategy/estimate${query({
+        amount: args.amount,
+        category_id: args.categoryId,
+        merchant: args.merchant,
+        payment_style: args.paymentStyle,
+        is_overseas: args.isOverseas === undefined ? undefined : (args.isOverseas ? '1' : '0'),
+        asOf: args.asOf,
+      })}`);
+      const rows = (res && res.data) || [];
+      const comparable = Boolean(res && res.comparable);
+      const cards = rows.map((r, i) => ({
+        rank: i + 1,
+        cardProductId: r.cardProductId,
+        issuer: r.issuer,
+        productName: r.productName,
+        benefit: won(r.benefit),
+        thresholdMet: Boolean(r.thresholdMet),
+        thresholdUnmet: Boolean(r.thresholdUnmet),
+        appliedBenefitId: r.applied ? r.applied.id : null,
+        appliedRate: r.applied ? r.applied.rate : null,
+        matchedBy: r.applied ? r.applied.matched || null : null,
+        capped: Boolean(r.capped),
+        cappedBy: r.cappedBy || null,
+        unappliedCapWindows: r.unappliedCapWindows || [],
+      }));
+      const assumptions = [
+        '추정값이다. 실제 혜택은 카드사 명세서가 기준이다.',
+        THRESHOLD_ASSUMPTION,
+        '한도 잔여는 앱에 기록된 이번 달 1일~결제일 거래로 다시 계산한 값이라 카드사 집계와 다를 수 있다.',
+        '더 안 쓰는 카드는 후보에서 빠진다.',
+        '월 정액형 혜택은 결제 건별 추정에 들어가지 않는다(ft_card_benefits 참고).',
+      ];
+      if (!args.paymentStyle) assumptions.push('결제방식을 주지 않아 결제방식 조건이 붙은 혜택은 빠졌다.');
+      if (args.isOverseas === undefined) assumptions.push('해외 여부를 주지 않아 국내 결제로 계산했다.');
+      if (rows.some((r) => r.undatedSkipped)) assumptions.push('날짜 조건이 붙은 혜택 일부를 계산에 넣지 못했다.');
+      if (cards.some((c) => c.unappliedCapWindows.length)) assumptions.push('일부 한도는 누적을 몰라 적용하지 못했다 — 실제 혜택이 더 작을 수 있다.');
+      return {
+        estimated: true,
+        asOf: (res && res.asOf) || args.asOf || null,
+        comparable,
+        ...recommendationOf(cards, comparable),
+        cards,
+        assumptions,
+      };
+    },
+  },
+  {
+    name: 'ft_card_missed_benefit',
+    title: '다른 카드였다면 받았을 차액',
+    description: '기간 안의 지난 결제를 카드마다 다시 계산해, 가장 나은 카드로 결제했다면 더 받았을 금액(차액)을 돌려준다. 실적은 그 결제가 있던 달 기준으로 판정한다. 추정값이다. 기간이 없으면 최근 3개월.',
+    inputSchema: {
+      type: 'object',
+      properties: { from: { ...YMD, description: '시작일(포함)' }, to: { ...YMD, description: '종료일(포함). 없으면 오늘' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/card-strategy/comparison${query({ from: args.from, to: args.to })}`);
+      const products = await client.get('/api/card-products?include_inactive=1');
+      const names = new Map(((products && products.data) || []).map((p) => [p.id, `${p.issuer} ${p.product_name}`]));
+      const details = [...((res && res.details) || [])].sort((a, b) => b.gap - a.gap);
+      const comparable = Boolean(res && res.comparable);
+      const assumptions = [
+        '추정값이다. 지난 결제를 지금 등록된 혜택 규칙으로 다시 계산한 값이다.',
+        '실제 결제 카드의 혜택도 앱 계산값이다. 카드사가 실제로 준 금액과 다를 수 있다.',
+      ];
+      if (res && res.thresholdEstimated) assumptions.push(THRESHOLD_ASSUMPTION);
+      if (res && res.unknownCard) assumptions.push(`어느 카드 상품인지 모르는 카드 결제 ${res.unknownCard}건은 계산에서 뺐다.`);
+      return {
+        estimated: true,
+        period: (res && res.period) || null,
+        generatedAt: generatedAt(),
+        comparable,
+        reason: comparable ? null : (COMPARISON_REASONS[res && res.reason] || (res && res.reason) || null),
+        totalGap: won(res && res.totalGap),
+        byCard: ((res && res.byCard) || []).map((c) => ({
+          cardProductId: c.cardId, productName: c.productName, gapIfUsed: won(c.gapIfUsed),
+        })),
+        topTransactions: details.slice(0, MISSED_TOP).map((d) => ({
+          transactionId: d.transactionId,
+          merchant: d.merchant,
+          amount: won(d.amount),
+          actual: d.actual ? { cardProductId: d.actual.cardId, card: names.get(d.actual.cardId) || null, benefit: won(d.actual.benefit) } : null,
+          best: { cardProductId: d.best.cardId, card: names.get(d.best.cardId) || d.best.productName, benefit: won(d.best.benefit) },
+          gap: won(d.gap),
+        })),
+        transactionsTruncated: details.length > MISSED_TOP,
+        assumptions,
+      };
+    },
+  },
+  {
+    name: 'ft_card_billing',
+    title: '결제가 청구되는 달',
+    description: '구매일과 결제수단으로 그 결제가 청구될 달을 추정한다(결제일·마감일 기준). 같은 결제가 전월실적으로 잡히는 달(구매일의 달력월)은 thresholdMonth 로 따로 준다 — 두 기간은 다르다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        purchaseDate: { ...YMD, description: '구매일' },
+        paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 id. 없으면 구매일의 달로 본다' },
+      },
+      required: ['purchaseDate'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/card-products/billing-month${query({
+        purchase_date: args.purchaseDate, payment_method_id: args.paymentMethodId,
+      })}`);
+      const d = (res && res.data) || {};
+      const notes = [PERIOD_NOTE];
+      if (!d.resolved) notes.push('카드의 결제일·마감일을 몰라 구매일의 달을 청구월로 봤다.');
+      if (d.ambiguous) notes.push('이 결제수단에 청구 주기가 다른 카드 상품이 여럿이라 고를 수 없었다.');
+      return {
+        purchaseDate: args.purchaseDate,
+        billingMonth: d.billing_month || null,
+        resolved: Boolean(d.resolved),
+        ambiguous: Boolean(d.ambiguous),
+        cardProduct: d.card_product ? { id: d.card_product.id, productName: d.card_product.product_name } : null,
+        thresholdMonth: args.purchaseDate.slice(0, 7),
+        benefitMonthAffected: nextMonth(args.purchaseDate.slice(0, 7)),
+        notes,
+      };
+    },
+  },
+  {
+    name: 'ft_toggle_threshold_exclusion',
+    title: '전월실적 제외 토글',
+    description: '거래 하나를 카드 전월실적에서 빼거나(excluded=true) 다시 넣는다(excluded=false). 카드사가 실적에서 빼는 결제(세금·상품권 등)를 맞추는 데 쓴다. 감사 로그에 mcp 로 남고 화면에서 되돌릴 수 있다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        transactionId: { ...ID, description: 'ft_card_threshold_transactions 의 거래 id' },
+        excluded: { type: 'boolean' },
+        reason: { type: 'string', maxLength: 200, description: '뺀 이유(뺄 때만)' },
+      },
+      required: ['transactionId', 'excluded'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const id = Number(args.transactionId);
+      if (args.excluded) {
+        await client.post('/api/card-strategy/exclusions', { transaction_id: id, reason: args.reason || null });
+        return { transactionId: id, excluded: true };
+      }
+      const res = await client.del(`/api/card-strategy/exclusions/${id}`);
+      return { transactionId: id, excluded: false, wasExcluded: Boolean(res && res.restored) };
     },
   },
 ];
