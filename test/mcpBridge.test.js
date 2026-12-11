@@ -162,7 +162,7 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 22개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 26개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
@@ -171,8 +171,9 @@ describe('C. 실제 앱과 붙여서', () => {
         'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
         'ft_installment_billing_estimate', 'ft_installments',
-        'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals', 'ft_revolving', 'ft_savings',
-        'ft_search_transactions', 'ft_status', 'ft_top_merchants',
+        'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals',
+        'ft_resolve_category', 'ft_resolve_merchant', 'ft_resolve_period', 'ft_revolving', 'ft_savings',
+        'ft_search_transactions', 'ft_spending_query', 'ft_status', 'ft_top_merchants',
       ],
     );
   });
@@ -746,6 +747,141 @@ describe('F. 카드 혜택·전월실적 툴(#742)', () => {
     t = await call('ft_card_thresholds', { asOf: AS_OF });
     a = t.cards.find((c) => c.cardProductId === cardA);
     assert.equal(a.spend.value, 403054);
+  });
+});
+
+describe('G. 자연어 해석·질의 툴과 프롬프트(#745)', () => {
+  const G_PORT = PORT + 4;
+  const G_BASE = `http://127.0.0.1:${G_PORT}`;
+  const TODAY = new Date().toLocaleDateString('sv-SE');
+  const THIS_MONTH = TODAY.slice(0, 7);
+  let server;
+  let mcp;
+  let cafe;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${G_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(name, args = {}) {
+    const res = await mcp.client.callTool({ name, arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: G_PORT });
+    try {
+      const cats = (await api('GET', '/api/categories')).body;
+      // 시드 분류 이름을 쓴다(합성). 「외식·카페」 「식비」.
+      cafe = cats.find((c) => c.name === '외식·카페').id;
+      const food = cats.find((c) => c.name === '식비').id;
+      const pm = (await api('GET', '/api/payment-methods')).body[0].id;
+      const rows = [
+        { amount: 12000, merchant: '스타벅스 테스트점', category_id: cafe },
+        { amount: 8000, merchant: '스타벅스 테스트2점', category_id: cafe },
+        { amount: 30000, merchant: '테스트마트', category_id: food },
+        { amount: 50000, merchant: '스타벅스 테스트점', category_id: cafe, payment_style: '할부' },
+      ];
+      for (const r of rows) {
+        const created = await api('POST', '/api/transactions', { date: `${THIS_MONTH}-01`, payment_method_id: pm, ...r });
+        assert.equal(created.status, 201, created.text);
+      }
+      mcp = await connect({ config: { baseUrl: G_BASE, writeEnabled: false } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('G-1. 기간 해석은 이 기기의 오늘을 쓴다', async () => {
+    const s = await call('ft_resolve_period', { text: '이번 달' });
+    assert.equal(s.today, TODAY);
+    assert.deepEqual([s.from, s.to], [`${THIS_MONTH}-01`, TODAY]);
+    const bad = await call('ft_resolve_period', { text: '작년 추석 즈음' });
+    assert.equal(bad.resolved, false);
+  });
+
+  test('G-2. 카테고리 해석은 후보를 주고, 비슷하면 확정하지 않는다', async () => {
+    const s = await call('ft_resolve_category', { text: '외식비' });
+    assert.equal(s.candidates[0].id, cafe);
+    assert.equal(s.ambiguous, false);
+    const tie = await call('ft_resolve_category', { text: '밥' });
+    assert.equal(tie.ambiguous, true);
+    assert.ok(tie.candidates.length >= 2);
+    const byMerchant = await call('ft_resolve_category', { text: '스타벅스' });
+    assert.equal(byMerchant.candidates[0].id, cafe);
+    assert.match(byMerchant.candidates[0].reason, /가맹점/);
+  });
+
+  test('G-3. 가맹점 해석은 줄임말을 저장된 이름으로 바꾼다', async () => {
+    const s = await call('ft_resolve_merchant', { text: '스벅' });
+    assert.equal(s.term, '스타벅스');
+    assert.equal(s.candidates.length, 2);
+  });
+
+  test('G-4. 질의는 해석 결과와 서버 합계를 함께 낸다(할부 제외)', async () => {
+    const s = await call('ft_spending_query', { categoryText: '외식비' });
+    assert.equal(s.answered, true);
+    assert.deepEqual(s.interpreted.categories.used.map((c) => c.id), [cafe]);
+    assert.equal(s.interpreted.period.source, '기본값(이번 달)');
+    assert.equal(s.total.value, 20000);
+    assert.equal(s.count, 2);
+    const byMerchant = await call('ft_spending_query', { merchantText: '스벅', groupBy: 'merchant' });
+    assert.equal(byMerchant.total.value, 20000);
+    assert.deepEqual(byMerchant.interpreted.merchant.terms, ['스타벅스']);
+    // 합계만 물어도 실제로 합산된 가맹점 이름을 싣는다.
+    const plain = await call('ft_spending_query', { merchantText: '스벅' });
+    assert.deepEqual(plain.interpreted.merchant.matchedMerchants.sort(), ['스타벅스 테스트2점', '스타벅스 테스트점']);
+    assert.equal(plain.interpreted.merchant.matchedMerchantCount, 2);
+    assert.deepEqual(byMerchant.groups.map((g) => [g.key, g.total.value]),
+      [['스타벅스 테스트점', 12000], ['스타벅스 테스트2점', 8000]]);
+  });
+
+  test('G-5. 해석이 모호하거나 실패해도 interpreted 는 항상 있고 합계는 없다', async () => {
+    const amb = await call('ft_spending_query', { categoryText: '밥' });
+    assert.equal(amb.answered, false);
+    assert.equal(amb.total, null);
+    assert.equal(amb.interpreted.categories.ambiguous, true);
+    assert.ok(amb.interpreted.categories.candidates.length >= 2);
+    const bad = await call('ft_spending_query', { periodText: '작년 추석 즈음' });
+    assert.equal(bad.answered, false);
+    assert.equal(bad.interpreted.period.resolved, false);
+    const picked = await call('ft_spending_query', { categoryIds: [cafe], from: `${THIS_MONTH}-01`, to: TODAY });
+    assert.equal(picked.answered, true);
+    assert.equal(picked.total.value, 20000);
+  });
+
+  test('G-6. 프롬프트 3개가 있고, 툴 순서를 담는다', async () => {
+    const list = await mcp.client.listPrompts();
+    assert.deepEqual(list.prompts.map((p) => p.name).sort(), ['budget_check', 'card_month_plan', 'monthly_review']);
+    const p = await mcp.client.getPrompt({ name: 'monthly_review', arguments: { month: '지난달' } });
+    const text = p.messages[0].content.text;
+    assert.match(text, /ft_resolve_period \{ text: "지난달" \}/);
+    assert.match(text, /ft_spending_query/);
+    await assert.rejects(() => mcp.client.getPrompt({ name: 'nope', arguments: {} }));
+  });
+
+  test('G-7. 지출 합계 API 는 모르는 group_by 와 빠진 기간을 400 으로 거부한다', async () => {
+    assert.equal((await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&group_by=day`)).status, 400);
+    assert.equal((await api('GET', '/api/transactions/summary/spending')).status, 400);
+    const ok = await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&group_by=category`);
+    assert.equal(ok.status, 200, ok.text);
+    assert.equal(ok.body.total, 50000);
+    // merchant 를 여러 번 주면 하나라도 맞는 결제를 센다.
+    const multi = await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&merchant=${encodeURIComponent('테스트2점')}&merchant=${encodeURIComponent('테스트마트')}`);
+    assert.equal(multi.body.total, 38000);
   });
 });
 
