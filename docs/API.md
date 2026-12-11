@@ -1763,7 +1763,7 @@
 - **응답 스키마**: `{ "month": "string", "data": [ recurring_rules 행 + category_name, payment_method_name ] }`
 - **비고**: 따라잡기(#279)가 자동으로 만드는 것과 별개다. 이쪽은 사용자가 확인하고
   `confirm` / `skip` 을 누르는 흐름이다.
-- **대상**: 켜진 규칙 중 그 달에 유효한 것만(`starts_on` < 다음 달 1일, `ends_on` 이 없거나 ≥ 그 달 1일). 기간이 끝났거나 아직 시작 안 한 규칙은 켜져 있어도 빠진다(#837)
+- **대상**: 켜진 규칙 중 그 달에 유효한 것만(`starts_on` < 다음 달 1일, `ends_on` 이 없거나 ≥ 그 달 1일). 기간이 끝났거나 아직 시작 안 한 규칙은 켜져 있어도 빠진다(#837). 기준은 «그 달에 걸치는가» 라서, 그 달 중순에 시작하는 규칙은 들어간다. MCP `ft_recurring_rules` 의 `activeCount` 는 «오늘 유효한가» 로 세므로 두 수가 다를 수 있다
 
 ### POST / PUT /api/recurring-rules — 늘어난 필드
 - `freq` (optional, default `monthly`): `daily` / `monthly` / `yearly`
