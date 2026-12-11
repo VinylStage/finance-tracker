@@ -4,6 +4,7 @@ const { summarizeBenefit } = require('./benefitSummary');
 const { resolvePeriodText } = require('./period');
 const { scoreCategories, scoreMerchants } = require('./resolve');
 const rec = require('./recommend');
+const budgetLib = require('./budget');
 
 // 툴 정의(ADR 0011).
 //
@@ -374,6 +375,70 @@ function rankingOf(rows, thresholdById, texts, benefitMonth) {
       caveats: e.caveats,
     };
   });
+}
+
+// ── 거래·카테고리 쓰기(#741) ──
+// 전부 기존 라우트를 거친다. 파생 거래 잠금·검증은 라우트가 하고, 여기서 다시 하지 않는다.
+// 다만 지운(비활성) 카테고리·결제수단으로 새 거래가 만들어지는 구멍(#677)을 이 경로로
+// 넓히지 않도록, 쓰기 전에 활성 목록에 있는지 확인한다.
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+const UNDO_HINT = '되돌리려면 ft_undo 에 이 actionId 를 넣는다. 화면의 설정 > 변경 이력에서도 되돌릴 수 있다.';
+const UNDOABLE_LIMIT = 20;
+
+async function assertActiveRefs(client, { categoryId, paymentMethodId }) {
+  if (categoryId !== undefined && categoryId !== null) {
+    const cats = (await client.get('/api/categories')) || [];
+    if (!cats.some((c) => c.id === Number(categoryId))) {
+      throw new Error(`카테고리 ${categoryId} 는 없거나 지운 카테고리다. ft_list_categories 로 활성 카테고리를 고른다.`);
+    }
+  }
+  if (paymentMethodId !== undefined && paymentMethodId !== null) {
+    const pms = (await client.get('/api/payment-methods')) || [];
+    if (!pms.some((p) => p.id === Number(paymentMethodId))) {
+      throw new Error(`결제수단 ${paymentMethodId} 는 없거나 지운 결제수단이다. ft_list_payment_methods 로 활성 결제수단을 고른다.`);
+    }
+  }
+}
+
+// 방금 MCP 로 쓴 행의 작업 id. 감사 로그에서 그 표·행의 가장 최근 mcp 기록을 찾는다.
+async function lastActionId(client, table, rowId) {
+  const res = await client.get('/api/audit/log?actor=mcp&limit=50');
+  const hit = ((res && res.data) || []).find((e) => e.table_name === table && Number(e.row_id) === Number(rowId));
+  return hit ? hit.action_id : null;
+}
+
+// 메모·승인번호는 내보내지 않는다(ADR 0011).
+function projectTxForWrite(t) {
+  if (!t) return null;
+  return {
+    id: t.id,
+    date: t.date,
+    amount: won(t.amount),
+    merchant: t.merchant || null,
+    categoryId: t.category_id,
+    category: t.category_name || null,
+    paymentMethodId: t.payment_method_id ?? null,
+    paymentMethod: t.payment_method_name || null,
+    cardProductId: t.card_product_id ?? null,
+    paymentStyle: t.payment_style || null,
+    isOverseas: Boolean(t.is_overseas),
+    origin: t.origin || null,
+  };
+}
+
+function txBody(t) {
+  return {
+    date: t.date,
+    category_id: t.category_id,
+    amount: t.amount,
+    payment_method_id: t.payment_method_id ?? null,
+    card_product_id: t.card_product_id ?? null,
+    payment_style: t.payment_style || '일시불',
+    merchant: t.merchant ?? null,
+    memo: t.memo ?? null,
+    is_overseas: t.is_overseas ? 1 : 0,
+  };
 }
 
 const TOOLS = [
@@ -758,6 +823,68 @@ const TOOLS = [
           spent: won(r.spent),
           ratio: r.monthly_budget ? round2(r.spent / r.monthly_budget) : null,
         })),
+      };
+    },
+  },
+  {
+    name: 'ft_budget_status',
+    title: '예산 점검(월말 추정 포함)',
+    description: '예산이 있는 카테고리마다 사용액·비율·판정(normal/caution/over, 화면과 같은 규칙: 80% 이상 caution, 100% 초과 over)과 월말 추정을 돌려준다. 월말 추정은 이미 정해진 지출(할부 회차·반복거래 예정분)과 지금 속도의 추세 추정을 나눠 싣는다. 푸시 알림이 아니다 — 물었을 때 답하는 점검이다. onlyAtRisk 면 주의·초과(지금 또는 추정)만.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        month: { ...YM, description: 'YYYY-MM. 없으면 이번 달' },
+        onlyAtRisk: { type: 'boolean', description: '주의·초과(지금, 정해진 지출 포함, 월말 추정 중 하나라도)만' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/transactions/summary/budget-projection${query({ month: args.month })}`);
+      const budgetStatus = await budgetLib.loadBudgetStatus();
+      const meta = { state: res.state, daysInMonth: res.daysInMonth, elapsedDays: res.elapsedDays };
+      let rows = ((res && res.data) || []).map((r) => budgetLib.projectCategory(r, meta, budgetStatus));
+      if (args.onlyAtRisk) rows = rows.filter(budgetLib.atRisk);
+      const w = (n) => (n === null || n === undefined ? null : won(n));
+      return {
+        month: res.month,
+        today: res.today,
+        monthState: res.state,
+        daysInMonth: res.daysInMonth,
+        remainingDays: Math.max(0, res.daysInMonth - res.elapsedDays),
+        generatedAt: generatedAt(),
+        basis: BUDGET_BASIS,
+        categories: rows.map((c) => ({
+          categoryId: c.categoryId,
+          category: c.category,
+          majorType: c.majorType,
+          budget: won(c.budget),
+          spent: won(c.spent),
+          ratio: c.ratio,
+          level: c.level,
+          remaining: won(c.remaining),
+          over: won(c.over),
+          projection: {
+            spentToDate: won(c.projection.spentToDate),
+            scheduledAhead: {
+              recordedAhead: won(c.projection.scheduledAhead.recordedAhead),
+              recurring: won(c.projection.scheduledAhead.recurring),
+            },
+            trendAhead: w(c.projection.trendAhead),
+            projectedMonthEnd: w(c.projection.projectedMonthEnd),
+            projectedLevel: c.projection.projectedLevel,
+            committedLevel: c.projection.committedLevel,
+          },
+          dailyAllowanceLeft: w(c.dailyAllowanceLeft),
+        })),
+        assumptions: [
+          '판정 규칙은 화면과 같다: 80% 미만 normal, 80% 이상 100% 이하 caution, 100% 초과 over.',
+          '예산 사용액(spent)은 그 분류에 그 달 날짜로 기록된 거래 전부다(대시보드와 같은 기준). 할부 회차는 항상 «할부회차금»(부채상환) 분류에 잡히므로, 할부로 산 물건의 원래 분류(식비 등) 예산에는 들어가지 않는다.',
+          'scheduledAhead.recordedAhead 는 오늘 뒤 날짜로 이미 기록된 거래다. 추세(trendAhead)는 오늘까지 직접 입력·임포트한 지출의 하루 평균 × 남은 날이다. 할부·반복 거래는 추세에 넣지 않는다.',
+          '반복거래 예정분은 앱에 등록된 활성 규칙 기준이다.',
+          '이번 달이 아니면 추세는 없다(지난달은 0, 다음 달은 모름).',
+        ],
       };
     },
   },
@@ -1202,6 +1329,201 @@ const TOOLS = [
       }
       const res = await client.del(`/api/card-strategy/exclusions/${id}`);
       return { transactionId: id, excluded: false, wasExcluded: Boolean(res && res.restored) };
+    },
+  },
+  {
+    name: 'ft_create_transaction',
+    title: '거래 추가',
+    description: '거래 한 건을 직접 입력 거래(manual)로 추가한다. 카테고리·결제수단은 활성인 것만 받는다. 할부 원본·부채·반복규칙은 만들지 않는다. 감사 로그에 mcp 로 남고 actionId 로 되돌릴 수 있다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: { ...YMD, description: '거래일' },
+        amount: { type: 'integer', minimum: 1, description: '금액(원)' },
+        merchant: { type: 'string', maxLength: 200, description: '가맹점' },
+        categoryId: { ...ID, description: 'ft_list_categories 의 활성 카테고리 id' },
+        paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 활성 결제수단 id' },
+        cardProductId: { ...ID, description: '그 결제수단의 카드 상품 id' },
+        paymentStyle: { type: 'string', enum: ['일시불', '할부', '리볼빙'] },
+        isOverseas: { type: 'boolean', description: '해외결제' },
+        memo: { type: 'string', maxLength: 500, description: '메모. 응답에는 다시 싣지 않는다' },
+      },
+      required: ['date', 'amount', 'categoryId'],
+      additionalProperties: false,
+    },
+    annotations: WRITE,
+    write: true,
+    async handler(client, args) {
+      await assertActiveRefs(client, args);
+      const res = await client.post('/api/transactions', {
+        date: args.date,
+        amount: args.amount,
+        merchant: args.merchant ?? null,
+        category_id: args.categoryId,
+        payment_method_id: args.paymentMethodId ?? null,
+        card_product_id: args.cardProductId ?? null,
+        payment_style: args.paymentStyle || '일시불',
+        is_overseas: args.isOverseas ? 1 : 0,
+        memo: args.memo ?? null,
+      });
+      const id = res && res.id;
+      const created = await client.get(`/api/transactions/${id}`);
+      return { id, actionId: await lastActionId(client, 'transactions', id), transaction: projectTxForWrite(created), undo: UNDO_HINT };
+    },
+  },
+  {
+    name: 'ft_update_transaction',
+    title: '거래 고치기',
+    description: '거래 한 건의 필드를 바꾼다. 준 필드만 바뀌고 나머지(메모 포함)는 그대로다. 할부·리볼빙·반복 원본에서 만들어진 파생 거래는 앱이 거부하고, 그 거부 문장을 그대로 돌려준다. before/after 와 actionId 를 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { ...ID, description: '거래 id(ft_search_transactions)' },
+        date: { ...YMD, description: '거래일' },
+        amount: { type: 'integer', minimum: 1, description: '금액(원)' },
+        merchant: { type: 'string', maxLength: 200, description: '가맹점' },
+        categoryId: { ...ID, description: 'ft_list_categories 의 활성 카테고리 id' },
+        paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 활성 결제수단 id' },
+        cardProductId: { ...ID, description: '그 결제수단의 카드 상품 id' },
+        paymentStyle: { type: 'string', enum: ['일시불', '할부', '리볼빙'] },
+        isOverseas: { type: 'boolean', description: '해외결제' },
+        memo: { type: 'string', maxLength: 500, description: '새 메모. 빈 문자열이면 지운다. 응답에는 싣지 않는다' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { ...WRITE, idempotentHint: true },
+    write: true,
+    async handler(client, args) {
+      const before = await client.get(`/api/transactions/${Number(args.id)}`);
+      await assertActiveRefs(client, args);
+      const body = txBody(before);
+      const map = {
+        date: 'date', amount: 'amount', merchant: 'merchant', categoryId: 'category_id',
+        paymentMethodId: 'payment_method_id', cardProductId: 'card_product_id', paymentStyle: 'payment_style', memo: 'memo',
+      };
+      for (const [k, col] of Object.entries(map)) if (args[k] !== undefined) body[col] = args[k];
+      if (args.isOverseas !== undefined) body.is_overseas = args.isOverseas ? 1 : 0;
+      // 결제수단을 바꾸면 카드 상품도 다시 정해야 한다(라우트와 같은 규칙). 안 주면 비운다.
+      if (args.paymentMethodId !== undefined && args.cardProductId === undefined
+        && Number(args.paymentMethodId) !== Number(before.payment_method_id)) body.card_product_id = null;
+      await client.put(`/api/transactions/${Number(args.id)}`, body);
+      const after = await client.get(`/api/transactions/${Number(args.id)}`);
+      return {
+        id: Number(args.id),
+        before: projectTxForWrite(before),
+        after: projectTxForWrite(after),
+        memoChanged: args.memo !== undefined,
+        actionId: await lastActionId(client, 'transactions', args.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_delete_transaction',
+    title: '거래 지우기',
+    description: '거래 한 건을 지운다. 파생 거래(할부·리볼빙 등)는 앱이 거부한다 — 원본을 고쳐야 한다. 지우기 전에 사용자에게 어느 거래인지 확인받는다. 지운 것은 actionId 로 되돌릴 수 있다. 여러 건·전체 삭제 툴은 없다.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { ...ID, description: '거래 id' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: DESTRUCTIVE,
+    write: true,
+    async handler(client, args) {
+      const before = await client.get(`/api/transactions/${Number(args.id)}`);
+      await client.del(`/api/transactions/${Number(args.id)}`);
+      return {
+        deleted: true,
+        transaction: projectTxForWrite(before),
+        actionId: await lastActionId(client, 'transactions', args.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_set_category_budget',
+    title: '카테고리 월 예산 바꾸기',
+    description: '활성 카테고리 하나의 월 예산을 바꾼다. 0 이면 예산 없음. 이름·대분류는 그대로다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        categoryId: { ...ID, description: 'ft_list_categories 의 id' },
+        monthlyBudget: { type: 'integer', minimum: 0, description: '월 예산(원)' },
+      },
+      required: ['categoryId', 'monthlyBudget'],
+      additionalProperties: false,
+    },
+    annotations: { ...WRITE, idempotentHint: true },
+    write: true,
+    async handler(client, args) {
+      const cats = (await client.get('/api/categories')) || [];
+      const c = cats.find((x) => x.id === Number(args.categoryId));
+      if (!c) throw new Error(`카테고리 ${args.categoryId} 는 없거나 지운 카테고리다.`);
+      await client.put(`/api/categories/${c.id}`, {
+        major_type: c.major_type, name: c.name, monthly_budget: args.monthlyBudget, is_active: c.is_active,
+      });
+      return {
+        categoryId: c.id,
+        category: c.name,
+        before: won(c.monthly_budget),
+        after: won(args.monthlyBudget),
+        actionId: await lastActionId(client, 'categories', c.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_list_undoable',
+    title: 'AI 가 한 변경 목록(되돌리기 후보)',
+    description: `MCP 로 한 변경 가운데 아직 되돌리지 않은 것을 최근 순으로 돌려준다(최대 ${UNDOABLE_LIMIT}개 작업). 작업마다 actionId, 시각, 바뀐 표와 건수. 값(변경 전후 내용)은 싣지 않는다.`,
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', minimum: 1, maximum: UNDOABLE_LIMIT } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get('/api/audit/log?actor=mcp&limit=200');
+      const groups = new Map();
+      for (const e of (res && res.data) || []) {
+        if (e.undone_at) continue;
+        const g = groups.get(e.action_id) || { actionId: e.action_id, ts: e.ts, ops: new Set(), tables: new Set(), rows: 0 };
+        g.ops.add(e.op);
+        g.tables.add(e.table_name);
+        g.rows += 1;
+        groups.set(e.action_id, g);
+      }
+      const limit = Math.min(args.limit || 10, UNDOABLE_LIMIT);
+      return {
+        actions: [...groups.values()].slice(0, limit).map((g) => ({
+          actionId: g.actionId, ts: g.ts, ops: [...g.ops], tables: [...g.tables], affectedRows: g.rows,
+        })),
+        note: '되돌리기는 그 뒤에 같은 행이 또 바뀌었으면 거부된다. 사람이 한 변경은 여기 없다(화면에서 되돌린다).',
+      };
+    },
+  },
+  {
+    name: 'ft_undo',
+    title: 'AI 가 한 변경 되돌리기',
+    description: 'MCP 로 한 작업 하나(actionId)를 되돌린다. 사람이 화면에서 한 작업은 되돌리지 않는다. 그 사이에 값이 또 바뀌었으면 앱이 거부하고 이유를 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: { actionId: { type: 'string', minLength: 1, description: '쓰기 툴 응답이나 ft_list_undoable 의 actionId' } },
+      required: ['actionId'],
+      additionalProperties: false,
+    },
+    annotations: DESTRUCTIVE,
+    write: true,
+    async handler(client, args) {
+      const res = await client.get('/api/audit/log?actor=all&limit=200');
+      const rows = ((res && res.data) || []).filter((e) => e.action_id === args.actionId);
+      if (!rows.length) throw new Error('그 actionId 를 최근 변경 이력에서 찾지 못했다. ft_list_undoable 로 확인한다.');
+      if (rows.some((e) => e.actor !== 'mcp')) throw new Error('사람이 한 작업이라 MCP 로 되돌리지 않는다. 화면의 설정 > 변경 이력에서 되돌린다.');
+      const r = await client.post('/api/audit/undo', { action_id: args.actionId });
+      return { undone: true, actionId: args.actionId, reverted: r && r.reverted };
     },
   },
   {
