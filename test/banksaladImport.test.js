@@ -130,20 +130,25 @@ describe('파싱', () => {
 });
 
 describe('계획', () => {
-  test('결제수단의 마지막 직접 입력일 이전은 건너뛰고, 당일은 개수 기준으로 판정한다', () => {
+  test('기준일 없이 빈 기간도 채우고, 기존 거래는 ±1일까지 같은 결제로 본다(한 건에 한 행)', () => {
     addTx('2026-10-10', 5000, pmGana);
-    addTx('2026-10-20', 9000, pmGana, 'recurring'); // 반복 규칙 거래는 기준일을 밀지 않는다
     const p = plan([
       exp('2026-10-01', '앞', -1000),
-      exp('2026-10-10', '같은날기존', -5000),
-      exp('2026-10-10', '같은날새것', -5000),
+      exp('2026-10-11', '하루뒤 기존', -5000),
+      exp('2026-10-11', '하루뒤 새것', -5000),
       exp('2026-10-15', '뒤', -2000),
     ]);
     const s = methodSummary(p, '가나카드');
-    assert.strictEqual(s.cutoff, '2026-10-10');
-    assert.strictEqual(s.skipped.before_cutoff, 1);
     assert.strictEqual(s.skipped.duplicate, 1);
-    assert.strictEqual(s.new, 2);
+    assert.strictEqual(s.new, 3);
+  });
+
+  test('since 이전 행은 넣지 않는다', () => {
+    const p = planImport(parseBanksalad(xlsxOf([exp('2026-09-30', 'a', -1000), exp('2026-10-01', 'b', -1000)])), {}, { since: '2026-10-01' });
+    const s = methodSummary(p, '가나카드');
+    assert.strictEqual(s.skipped.before_since, 1);
+    assert.strictEqual(s.new, 1);
+    assert.strictEqual(p.summary.since, '2026-10-01');
   });
 
   test('등록된 할부와 구매일·총액이 맞는 행은 넣지 않는다', () => {
@@ -153,6 +158,21 @@ describe('계획', () => {
     const s = methodSummary(p, '가나카드');
     assert.strictEqual(s.skipped.installment, 1);
     assert.strictEqual(s.new, 1);
+  });
+
+  test('월 청구액으로 나오는 할부는 구매월~마지막 청구월 안에서 달마다 한 번 건너뛴다', () => {
+    db.prepare(`INSERT INTO installments (purchase_date, merchant, total_amount, months, monthly_amount, payment_method_id, start_billing_month)
+      VALUES ('2026-09-20', '게임기', 388800, 3, 129600, ?, '2026-10')`).run(pmGana);
+    const p = plan([
+      exp('2026-10-10', '청구1', -129600),
+      exp('2026-11-10', '청구2', -129600),
+      exp('2026-11-11', '같은달 또', -129600),
+      exp('2026-12-10', '청구3', -129600),
+      exp('2027-01-10', '끝난뒤', -129600),
+    ]);
+    const s = methodSummary(p, '가나카드');
+    assert.strictEqual(s.skipped.installment, 3);
+    assert.strictEqual(s.new, 2);
   });
 
   test('반복 규칙 거래와 금액이 같고 ±3일이면 이미 있는 것으로 본다(한 건씩만)', () => {
@@ -167,17 +187,42 @@ describe('계획', () => {
     assert.strictEqual(s.new, 2);
   });
 
-  test('환불은 앞선 같은 금액 결제와 짝지어 둘 다 빼고, 짝이 없으면 음수로 넣는다', () => {
+  test('환불: 파일 안 결제와 짝지으면 둘 다 빼고, 앱에 원 결제가 있으면 음수, 둘 다 없으면 넣지 않고 알린다', () => {
+    addTx('2026-10-20', 4000, pmGana);
     const p = plan([
       exp('2026-11-01', '샀다', -8000),
       exp('2026-11-03', '샀다 취소', 8000),
-      exp('2026-11-04', '예전 결제의 환불', 4000),
+      exp('2026-11-04', '앱에 있는 결제의 환불', 4000),
+      exp('2026-11-05', '프로모션 캐시백', 140000),
     ]);
     const s = methodSummary(p, '가나카드');
     assert.strictEqual(s.skipped.refund_pair, 2);
+    assert.strictEqual(s.skipped.refund_unpaired, 1);
     assert.strictEqual(s.new, 1);
-    assert.strictEqual(s.refunds, 1);
     assert.strictEqual(p.toInsert[0].amount, -4000);
+    assert.deepStrictEqual(p.summary.unpairedRefunds.map((r) => [r.date, r.amount]), [['2026-11-05', -140000]]);
+  });
+
+  test('다른 결제수단으로 산 것의 환불도 같은 파일 안에서 짝짓는다', () => {
+    const p = plan([exp('2026-11-01', '샀다', -6000, '다라 카드'), exp('2026-11-02', '환불', 6000)]);
+    assert.strictEqual(p.summary.totals.new, 0);
+  });
+
+  test('간편결제는 같은 날·같은 금액의 카드 결제(파일·앱)가 있으면 넣지 않는다', () => {
+    const cash = Number(db.prepare("SELECT id FROM payment_methods WHERE name = '현금'").get().id);
+    db.prepare("UPDATE payment_methods SET type = '현금성' WHERE id = ?").run(cash);
+    addTx('2026-11-03', 7000, pmDara);
+    const overrides = { paymentMethods: { '가나 페이': '현금' } };
+    const p = plan([
+      exp('2026-11-01', '카드로 낸 것', -5000),
+      exp('2026-11-01', '페이에 찍힌 같은 결제', -5000, '가나 페이'),
+      exp('2026-11-02', '페이 머니로만 낸 것', -3000, '가나 페이'),
+      exp('2026-11-03', '앱에 카드로 있는 결제', -7000, '가나 페이'),
+    ], overrides);
+    const pay = methodSummary(p, '현금');
+    assert.strictEqual(pay.skipped.paid_by_card, 2);
+    assert.strictEqual(pay.new, 1);
+    assert.strictEqual(p.summary.totals.new, 2);
   });
 
   test('매핑 안 된 결제수단은 넣지 않고 목록으로 알린다', () => {
@@ -198,12 +243,13 @@ describe('계획', () => {
     assert.strictEqual(p.toInsert[1].memo, '뱅크샐러드: 문화>도서 · 선물');
   });
 
-  test('결제수단별로 따로 판정한다', () => {
-    addTx('2026-11-10', 1000, pmGana);
+  test('결제수단별로 따로 판정하고, 월별 합계를 돌려준다', () => {
+    addTx('2026-11-01', 1000, pmGana);
     const p = plan([exp('2026-11-01', 'a', -1000), exp('2026-11-01', 'b', -1000, '다라 카드')]);
-    assert.strictEqual(methodSummary(p, '가나카드').skipped.before_cutoff, 1);
+    assert.strictEqual(methodSummary(p, '가나카드').skipped.duplicate, 1);
     assert.strictEqual(methodSummary(p, '다라카드').new, 1);
     assert.strictEqual(p.toInsert[0].payment_method_id, pmDara);
+    assert.deepStrictEqual(p.summary.totals.byMonth, { '2026-11': { count: 1, amount: 1000 } });
   });
 });
 
