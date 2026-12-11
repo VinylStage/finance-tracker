@@ -32,11 +32,12 @@ CSS 에서 사라진다.
 
 <!-- inventory:start -->
 
-### 백엔드 라우트 (26개 파일 / API 마운트 26개)
+### 백엔드 라우트 (27개 파일 / API 마운트 27개)
 
 | 마운트 | 파일 |
 |---|---|
 | `/api/advisor` | `advisor.js` |
+| `/api/anomalies` | `anomalies.js` |
 | `/api/audit` | `audit.js` |
 | `/api/banksalad-import` | `banksaladImport.js` |
 | `/api/card-benefits` | `cardBenefits.js` |
@@ -63,9 +64,9 @@ CSS 에서 사라진다.
 | `/api/stocks` | `stocks.js` |
 | `/api/transactions` | `transactions.js` |
 
-### 서비스 (28개)
+### 서비스 (29개)
 
-`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
+`anomalyDetect.js` · `auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
 
 ### 프론트엔드 페이지 (13개)
 
@@ -75,9 +76,9 @@ CSS 에서 사라진다.
 
 `AdvisorHeadroomCard` · `AdvisorNetWorthTable` · `AdvisorProjectionChart` · `AnchorNav` · `BottomTabBar` · `CardBenefitCapsFields` · `CardBenefitConditionFields` · `CardBenefitSection` · `CardEstimateHint` · `CardInventorySection` · `CardOverseasSection` · `CardPolicySection` · `CardProductSection` · `CardRemapSection` · `CardTierSection` · `CashFlowBars` · `CashFlowSankey` · `CatchupNotice` · `CategoryBadge` · `CategorySpendSection` · `CommandPalette` · `ConfirmProvider` · `CsvInvalidRows` · `DataIntegritySection` · `DebtInterestProjection` · `DebtRateHistory` · `DerivedBadge` · `DerivedTransactions` · `DuplicateCandidates` · `EmptyState` · `ErrorBoundary` · `HeatmapCardPicker` · `HeatmapPeriodPicker` · `Icon` · `InstallmentBillingHint` · `InstallmentMonthsPicker` · `InstallmentRegenerate` · `LoadError` · `Modal` · `MonthCalendarGrid` · `PeriodFilter` · `ReactivateRuleDialog` · `RetentionNotice` · `SavingsGoalBar` · `SpendHeatmap` · `ThresholdExclusionSection` · `TransactionCalendar` · `TransactionForm` · `TransactionList` · `TrustPanel` · `UndoSnackbar` · `WelcomeFlow` · `WelcomeGate` · `YearHeatmap`
 
-### 마이그레이션 (35개)
+### 마이그레이션 (36개)
 
-최신: `035-cash-anchors`
+최신: `036-anomaly-dismissals`
 
 
 <!-- inventory:end -->
@@ -214,13 +215,16 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 계산만 하는 POST(`/api/installments/billing-estimate`)는 쓰기가 아니라서 읽기 툴로 연다(#743)
 - 카드 혜택 요약(`mcp/benefitSummary.js`)은 `rule_json` 해석을 `src/services/benefitRules` 에서
   그대로 가져온다. DB 를 열지 않는 순수 모듈이라 경계 안이고, 요약과 앱 계산이 같은 해석을 쓴다(#742)
-- 쓰기 툴은 지금 `ft_toggle_threshold_exclusion`(전월실적 제외 토글) 하나다(#742)
+- 쓰기 툴은 지금 `ft_toggle_threshold_exclusion`(전월실적 제외 토글, #742)과 `ft_dismiss_anomaly`(이상 결제 «정상» 처리, #749)다
 - 자연어 해석(#745)은 브리지 안의 순수 함수다: 기간 `mcp/period.js`, 분류·가맹점 후보 `mcp/resolve.js`(별칭 사전은 코드 상수).
   «오늘» 은 브리지 프로세스의 로컬 날짜다(루프백만 허용하므로 앱과 같은 기기). 합계는 `GET /api/transactions/summary/spending` 이 낸다
 - MCP Prompts(`mcp/prompts.js`)는 툴 호출 순서를 적은 문장이고 데이터를 읽지 않는다
 - 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
   앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
   말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
+- 이상 결제(#749) 탐지는 `src/services/anomalyDetect.js` 순수 함수(임계값은 코드 상수)이고 `GET /api/anomalies` 가 부른다.
+  «정상» 판정은 `anomaly_dismissals`(마이그레이션 036)에 남아 기기를 바꿔도 유지된다. `ft_list_anomalies` 는 할부 중복 후보와
+  무결성 검사도 함께 부르되, 무결성 검사는 표본에 승인번호가 섞여 있어 이름·건수만 낸다
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
