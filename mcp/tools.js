@@ -367,6 +367,29 @@ async function resolveMerchant(client, text) {
 // ── 대화형 카드 추천(#747) ──
 const PAYMENT_STYLES = ['일시불', '할부', '리볼빙'];
 
+// 영수증·명세서·문자 초안(#748). 카드번호·승인번호·계좌번호 필드는 일부러 없다.
+const DRAFT_SOURCE = { type: 'string', enum: ['receipt', 'statement', 'sms', 'other'] };
+const DRAFT_ROWS = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 200,
+  items: {
+    type: 'object',
+    properties: {
+      date: { ...YMD, description: '결제일' },
+      amount: { type: 'integer', description: '원. 환불은 음수' },
+      merchant: { type: 'string', minLength: 1, maxLength: 100, description: '가맹점 이름만. 카드번호·계좌번호는 넣지 않는다' },
+      paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 id' },
+      paymentMethodHint: { type: 'string', maxLength: 50, description: 'id 를 모를 때 결제수단 이름 일부(예: 카드사 이름)' },
+      categoryId: { ...ID, description: '모르면 비운다 — 같은 가맹점의 지난 분류를 쓰거나 미분류로 저장' },
+      installmentMonths: { type: 'integer', minimum: 1, maximum: 60, description: '2 이상이면 할부(거래로 저장하지 않음)' },
+      memo: { type: 'string', maxLength: 200 },
+    },
+    required: ['date', 'amount', 'merchant'],
+    additionalProperties: false,
+  },
+};
+
 async function estimateRows(client, p) {
   const res = await client.get(`/api/card-strategy/estimate${query({
     amount: p.amount,
@@ -904,6 +927,77 @@ const TOOLS = [
         offset,
         truncated: offset + items.length < total,
         items,
+      };
+    },
+  },
+  {
+    name: 'ft_import_draft_preview',
+    title: '영수증·명세서·문자 초안 미리보기',
+    description: '영수증·카드 명세서·승인 문자에서 읽은 거래 초안을 검사한다. 데이터는 바꾸지 않는다. 행마다 오류, 기존 거래와의 중복 후보(duplicateOf: 같은 금액·날짜 ±1일·같아 보이는 가맹점), 초안 안 중복(duplicateInDraft), 할부 여부(kind), 결제수단·분류 추정을 돌려준다. 카드번호·승인번호·계좌번호는 보내지 않는다 — 가맹점·메모에 12자리 이상 숫자(마스킹 포함)가 있으면 그 행은 거부된다. 결과를 사용자에게 보여 주고 저장할 행을 고르게 한다.',
+    inputSchema: {
+      type: 'object',
+      properties: { source: DRAFT_SOURCE, rows: DRAFT_ROWS },
+      required: ['source', 'rows'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.post('/api/draft-import/preview', { source: args.source, rows: args.rows });
+      const rows = res.rows.map((r) => ({
+        idx: r.idx,
+        valid: r.valid,
+        errors: r.errors,
+        warnings: r.warnings,
+        kind: r.kind,
+        date: r.normalized.date,
+        amount: won(r.normalized.amount),
+        merchant: r.normalized.merchant,
+        installmentMonths: r.normalized.installmentMonths,
+        paymentMethod: r.normalized.paymentMethod,
+        paymentMethodId: r.normalized.paymentMethodId,
+        category: r.normalized.category,
+        categoryId: r.normalized.categoryId,
+        categoryBasis: r.normalized.categoryBasis,
+        duplicateOf: r.duplicateOf,
+        duplicateInDraft: r.duplicateInDraft,
+      }));
+      return {
+        source: res.source,
+        rows,
+        saveable: rows.filter((r) => r.valid && r.kind === 'transaction').map((r) => r.idx),
+        installments: rows.filter((r) => r.valid && r.kind === 'installment').map((r) => r.idx),
+        previewToken: res.preview_token,
+        next: '사용자가 저장할 행을 고르면 같은 source·rows 와 previewToken, include(행 번호)로 ft_import_draft_commit 을 부른다(쓰기 허용 시). 중복 후보는 기본으로 빼고 사용자에게 묻는다. 할부 행은 저장되지 않으니 앱의 할부 화면에서 등록하라고 안내한다.',
+      };
+    },
+  },
+  {
+    name: 'ft_import_draft_commit',
+    title: '초안 저장',
+    description: 'ft_import_draft_preview 로 본 초안 중 include 에 적은 행만 거래로 저장한다. 사용자가 고른 뒤에만 부른다. 미리보기와 같은 source·rows·previewToken 이 필요하다. 오류 행·할부 행을 고르면 전부 거부된다. 한 번의 저장은 작업 하나라 실행취소 한 번에 전부 돌아간다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: DRAFT_SOURCE,
+        rows: DRAFT_ROWS,
+        include: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 0 } },
+        previewToken: { type: 'string', minLength: 1 },
+      },
+      required: ['source', 'rows', 'include', 'previewToken'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const res = await client.post('/api/draft-import/commit', {
+        source: args.source, rows: args.rows, include: args.include, preview_token: args.previewToken,
+      });
+      return {
+        imported: res.imported,
+        transactionIds: res.transactionIds,
+        skipped: res.skipped,
+        actionId: res.action_id,
       };
     },
   },
