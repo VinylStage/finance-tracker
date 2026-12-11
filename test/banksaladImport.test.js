@@ -225,6 +225,64 @@ describe('계획', () => {
     assert.strictEqual(p.summary.totals.new, 2);
   });
 
+  test('간편결제 행은 카드에 등록된 할부의 월 청구액·총액과도 맞춘다. 회차는 카드 행과 나눠 쓴다(#820)', () => {
+    const cash = Number(db.prepare("SELECT id FROM payment_methods WHERE name = '현금'").get().id);
+    db.prepare("UPDATE payment_methods SET type = '현금성' WHERE id = ?").run(cash);
+    db.prepare(`INSERT INTO installments (purchase_date, merchant, total_amount, months, monthly_amount, payment_method_id, start_billing_month)
+      VALUES ('2026-09-10', '페이로 산 할부', 120000, 4, 30000, ?, '2026-10')`).run(pmGana);
+    db.prepare(`INSERT INTO installments (purchase_date, merchant, total_amount, months, monthly_amount, payment_method_id, start_billing_month)
+      VALUES ('2026-10-04', '페이 총액 분할', 80000, 4, 20000, ?, '2026-11')`).run(pmDara);
+    const overrides = { paymentMethods: { '가나 페이': '현금' } };
+    const p = plan([
+      exp('2026-09-10', '회차1(카드 행)', -30000),
+      exp('2026-09-10', '회차1(페이 행, 같은 회차)', -30000, '가나 페이'),
+      exp('2026-10-10', '회차2', -30000, '가나 페이'),
+      exp('2026-11-10', '회차3', -30000, '가나 페이'),
+      exp('2026-10-04', '총액 한 번', -80000, '가나 페이'),
+      exp('2027-02-10', '할부 끝난 뒤', -30000, '가나 페이'),
+    ], overrides);
+    assert.strictEqual(methodSummary(p, '가나카드').skipped.installment, 1);
+    const pay = methodSummary(p, '현금');
+    // 같은 날 카드 행이 9월 회차를 썼으므로 페이 행은 카드 결제와 같은 돈으로 빠진다.
+    assert.strictEqual(pay.skipped.paid_by_card, 1);
+    assert.strictEqual(pay.skipped.installment, 3);
+    assert.strictEqual(pay.new, 1);
+    assert.deepStrictEqual(p.toInsert.map((t) => t.date), ['2027-02-10']);
+  });
+
+  test('카드 행은 다른 카드의 할부와 맞추지 않는다', () => {
+    db.prepare(`INSERT INTO installments (purchase_date, merchant, total_amount, months, monthly_amount, payment_method_id, start_billing_month)
+      VALUES ('2026-09-10', '가나 할부', 120000, 4, 30000, ?, '2026-10')`).run(pmGana);
+    const p = plan([exp('2026-10-10', '다라로 낸 같은 금액', -30000, '다라 카드')]);
+    assert.strictEqual(methodSummary(p, '다라카드').new, 1);
+  });
+
+  test('exclude: 맞는 행을 하나씩 빼고(환불 짝짓기보다 먼저), 안 맞은 항목은 돌려준다(#820)', () => {
+    const p = plan([
+      exp('2026-08-31', '부분취소 할부 회차', -47600),
+      exp('2026-09-20', '부분취소 환급', 46400),
+      exp('2026-09-30', '부분취소 할부 회차', -47600),
+      exp('2026-09-30', '같은 날 같은 금액 다른 결제', -47600, '다라 카드'),
+    ], {
+      exclude: [
+        { date: '2026-08-31', amount: -47600 },
+        { date: '2026-09-20', amount: 46400 },
+        { date: '2026-09-30', amount: -47600, method: '가나 테스트카드(가나카드)' },
+        { date: '2026-12-01', amount: -1000, merchant: '오타' },
+      ],
+    });
+    assert.strictEqual(methodSummary(p, '가나카드').skipped.excluded, 3);
+    assert.strictEqual(methodSummary(p, '가나카드').skipped.refund_unpaired, 0);
+    assert.strictEqual(methodSummary(p, '다라카드').new, 1);
+    assert.deepStrictEqual(p.summary.excludeUnmatched.map((e) => [e.index, e.date]), [[3, '2026-12-01']]);
+  });
+
+  test('exclude 형식이 틀리면 사용자 입력 오류(조용히 무시하지 않는다)', () => {
+    for (const bad of [{}, [{ date: '2026/09/01', amount: -1 }], [{ date: '2026-09-01', amount: '-1' }], [{ date: '2026-09-01', amount: -1, method: 3 }]]) {
+      assert.throws(() => plan([exp('2026-09-01', 'a', -1)], { exclude: bad }), (e) => e.name === 'UserInputError');
+    }
+  });
+
   test('매핑 안 된 결제수단은 넣지 않고 목록으로 알린다', () => {
     const p = plan([exp('2026-11-01', 'a', -1000, '어딘가 페이머니'), exp('2026-11-02', 'b', -1000, '어딘가 페이머니')]);
     assert.strictEqual(p.toInsert.length, 0);
