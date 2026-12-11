@@ -1,6 +1,8 @@
 'use strict';
 const { won } = require('./format');
 const { summarizeBenefit } = require('./benefitSummary');
+const { resolvePeriodText } = require('./period');
+const { scoreCategories, scoreMerchants } = require('./resolve');
 
 // 툴 정의(ADR 0011).
 //
@@ -253,6 +255,42 @@ function recommendationOf(cards, comparable) {
     recommendation: { cardProductId: first.cardProductId, card: `${first.issuer} ${first.productName}`, benefit: first.benefit },
     recommendationNote: '추정 혜택이 가장 큰 카드다. 한도·실적 추정이 틀리면 순위가 바뀔 수 있다.',
   };
+}
+
+// ── 자연어 해석(#745) ──
+// 오늘은 이 프로세스의 로컬 날짜다. 브리지는 루프백으로만 붙으므로 앱과 같은 기기다.
+function localToday() {
+  return new Date().toLocaleDateString('sv-SE');
+}
+
+const MERCHANT_POOL = 5000;
+
+async function resolveCategory(client, text) {
+  const cats = ((await client.get('/api/categories')) || []);
+  // 그 말이 들어간 가맹점의 거래가 어느 분류였나. 전 기간 지출 기준이다.
+  let hits = [];
+  if (String(text).trim().length >= 2) {
+    const res = await client.get(`/api/transactions/summary/spending${query({
+      from: '2000-01-01', to: localToday(), merchant: String(text).trim(), group_by: 'category',
+    })}`);
+    const byName = new Map(cats.map((c) => [c.name, c.id]));
+    hits = ((res && res.groups) || [])
+      .filter((g) => byName.has(g.key))
+      .map((g) => ({ categoryId: byName.get(g.key), merchant: String(text).trim(), count: g.count }));
+  }
+  const r = scoreCategories(text, cats, hits);
+  return {
+    text,
+    ambiguous: r.ambiguous,
+    candidates: r.candidates.map((c) => ({ ...c, score: round2(c.score) })),
+    note: r.ambiguous ? '하나로 정하지 않았다. 사용자에게 어느 분류인지 묻거나 후보를 보여 준다.' : '점수가 가장 높은 후보가 뚜렷하다. 그래도 답할 때 어느 분류로 봤는지 말한다.',
+  };
+}
+
+async function resolveMerchant(client, text) {
+  const res = await client.get(`/api/transactions/suggest/merchants?limit=${MERCHANT_POOL}`);
+  const r = scoreMerchants(text, (res && res.data) || []);
+  return { text, term: r.term, ambiguous: r.ambiguous, candidates: r.candidates };
 }
 
 const TOOLS = [
@@ -943,6 +981,148 @@ const TOOLS = [
       }
       const res = await client.del(`/api/card-strategy/exclusions/${id}`);
       return { transactionId: id, excluded: false, wasExcluded: Boolean(res && res.restored) };
+    },
+  },
+  {
+    name: 'ft_resolve_period',
+    title: '기간 해석',
+    description: '«이번 달» «지난주» «작년 3분기» «최근 3개월» 같은 말을 이 기기의 오늘 기준 from/to 로 바꾼다. 주는 월요일 시작, 진행 중인 기간은 오늘까지. 모호하면 ambiguous 와 candidates, 못 알아들으면 resolved=false. 날짜 계산을 직접 하지 말고 이 툴을 쓴다.',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string', minLength: 1, description: '기간 표현' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(_client, args) {
+      return resolvePeriodText(args.text, localToday());
+    },
+  },
+  {
+    name: 'ft_resolve_category',
+    title: '카테고리 해석',
+    description: '«외식» «술값» 같은 말에 맞는 이 사용자의 카테고리 후보를 점수·이유와 함께 돌려준다. 이름·별칭·그 말이 들어간 가맹점의 거래 분류를 본다. 확정하지 않는다 — ambiguous 면 사용자에게 고르게 한다.',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string', minLength: 1 } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      return resolveCategory(client, args.text);
+    },
+  },
+  {
+    name: 'ft_resolve_merchant',
+    title: '가맹점 해석',
+    description: '«스벅» 같은 말에 맞는 실제 저장된 가맹점 이름 후보를 돌려준다. term 은 합계 필터에 쓸 말(가맹점 이름 일부)이고, 고를 수 없으면 null 이다.',
+    inputSchema: {
+      type: 'object',
+      properties: { text: { type: 'string', minLength: 1 } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      return resolveMerchant(client, args.text);
+    },
+  },
+  {
+    name: 'ft_spending_query',
+    title: '자연어 지출 질의',
+    description: '분류·가맹점·기간을 말 그대로 받아 해석하고, 서버가 합산한 지출 합계를 돌려준다. 응답의 interpreted 에 무엇으로 해석했는지가 항상 있다 — 사용자에게 그 해석을 함께 말한다. 해석이 모호하면 합계 없이(answered=false) 후보를 준다. 기간을 안 주면 이번 달.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        categoryText: { type: 'string', description: '분류를 가리키는 말. 예: 외식' },
+        categoryIds: { type: 'array', items: ID, description: '이미 고른 분류 id. 주면 categoryText 대신 쓴다' },
+        merchantText: { type: 'string', description: '가맹점을 가리키는 말. 예: 스벅' },
+        periodText: { type: 'string', description: '기간 표현. 예: 지난달' },
+        from: { ...YMD, description: '시작일. to 와 함께 주면 periodText 대신 쓴다' },
+        to: { ...YMD, description: '종료일(포함)' },
+        groupBy: { type: 'string', enum: ['category', 'merchant', 'month'] },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const interpreted = {};
+      const alternatives = [];
+      const notes = [];
+
+      // 기간
+      if (args.from && args.to) {
+        interpreted.period = { resolved: true, from: args.from, to: args.to, label: `${args.from}~${args.to}`, ambiguous: false, source: '직접 지정' };
+      } else {
+        const text = args.periodText || '이번 달';
+        const p = resolvePeriodText(text, localToday());
+        interpreted.period = { text, ...p, source: args.periodText ? '해석' : '기본값(이번 달)' };
+        if (p.candidates.length > 1) alternatives.push(...p.candidates.slice(1).map((c) => ({ kind: 'period', ...c })));
+      }
+      if (!interpreted.period.resolved) notes.push(interpreted.period.note || '기간을 해석하지 못했다.');
+
+      // 분류
+      let categoryIds = null;
+      if (args.categoryIds && args.categoryIds.length) {
+        const cats = await client.get('/api/categories?include_inactive=1');
+        const used = (cats || []).filter((c) => args.categoryIds.includes(c.id)).map((c) => ({ id: c.id, name: c.name }));
+        interpreted.categories = { source: '직접 지정', used, ambiguous: false };
+        categoryIds = args.categoryIds;
+      } else if (args.categoryText) {
+        const r = await resolveCategory(client, args.categoryText);
+        const top = r.candidates[0];
+        interpreted.categories = {
+          text: args.categoryText,
+          used: !r.ambiguous && top ? [{ id: top.id, name: top.name }] : [],
+          ambiguous: r.ambiguous,
+          candidates: r.candidates.slice(0, 5),
+        };
+        if (!r.ambiguous && top) {
+          categoryIds = [top.id];
+          alternatives.push(...r.candidates.slice(1, 4).map((c) => ({ kind: 'category', id: c.id, name: c.name, reason: c.reason })));
+        } else {
+          notes.push(r.candidates.length
+            ? `'${args.categoryText}' 에 맞는 분류가 여럿이다. categoryIds 로 골라 다시 부른다.`
+            : `'${args.categoryText}' 에 맞는 분류가 없다.`);
+        }
+      }
+
+      // 가맹점
+      let merchantTerm = null;
+      if (args.merchantText) {
+        const r = await resolveMerchant(client, args.merchantText);
+        interpreted.merchant = { text: args.merchantText, term: r.term, ambiguous: r.ambiguous, candidates: r.candidates.slice(0, 5) };
+        if (r.term) merchantTerm = r.term;
+        else notes.push(`'${args.merchantText}' 에 맞는 가맹점을 하나로 정하지 못했다.`);
+      }
+
+      const answered = interpreted.period.resolved
+        && (!args.categoryText || categoryIds !== null)
+        && (!args.merchantText || merchantTerm !== null);
+      const out = { interpreted, answered, generatedAt: generatedAt(), basis: EXPENSE_BASIS };
+      if (!answered) return { ...out, total: null, count: null, groups: [], alternatives, notes };
+
+      const res = await client.get(`/api/transactions/summary/spending${query({
+        from: interpreted.period.from,
+        to: interpreted.period.to,
+        category_id: categoryIds,
+        merchant: merchantTerm,
+        group_by: args.groupBy,
+      })}`);
+      return {
+        ...out,
+        total: won(res && res.total),
+        count: (res && res.count) || 0,
+        groupBy: args.groupBy || null,
+        groups: ((res && res.groups) || []).map((g) => ({ key: g.key, total: won(g.total), count: g.count })),
+        alternatives,
+        notes,
+      };
     },
   },
 ];
