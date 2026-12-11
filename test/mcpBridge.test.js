@@ -529,10 +529,16 @@ describe('E. 거래·집계 조회 툴(#740)', () => {
     assert.equal(tool.find((m) => m.merchant === '가게A').count, 2);
   });
 
-  test('E-7. 기간 비교와 현금흐름', async () => {
-    const cmp = await call('ft_compare_periods', { period: 'monthly' });
+  test('E-7. 기간 비교(span 은 비교 구간)와 현금흐름', async () => {
+    // span 은 «비교 구간» 이다. 서버 period 는 차트 단위라 한 단계 어긋난다(month → daily).
+    const cmp = await call('ft_compare_periods', { span: 'month' });
+    assert.equal(cmp.structuredContent.current, THIS_MONTH);
     assert.equal(cmp.structuredContent.expense.current.value, 50000);
     assert.equal(typeof cmp.structuredContent.expense.diff.value, 'number');
+    const yr = await call('ft_compare_periods', { span: 'year' });
+    assert.equal(yr.structuredContent.current, THIS_MONTH.slice(0, 4));
+    const bad = await mcp.client.callTool({ name: 'ft_compare_periods', arguments: { span: 'monthly' } });
+    assert.equal(bad.isError, true);
     const cf = await call('ft_cashflow', { granularity: 'monthly' });
     const p = cf.structuredContent.periods.find((x) => x.period === THIS_MONTH);
     assert.equal(p.expense.value, 50000);

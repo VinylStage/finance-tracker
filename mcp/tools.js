@@ -123,6 +123,12 @@ const EXPENSE_BASIS = '지출 = 수입이 아닌 카테고리의 거래 합. 결
 const BUDGET_BASIS = '사용액 = 그 달 그 카테고리 거래 전부의 합(할부 회차·부채 이자 파생 거래 포함). 대시보드 예산 막대와 같은 기준이다.';
 const SEARCH_LIMIT_MAX = 100;
 
+// period-comparison 의 period 는 «차트 단위» 다. 비교 구간은 한 단계 위다 —
+// daily 는 이번 달 vs 지난달(일별 차트), monthly 는 올해 vs 작년(월별 차트).
+// LLM 이 «이번 달 vs 지난달» 을 보려고 monthly 를 부르면 연간 비교를 받으므로,
+// 툴은 비교 구간 이름으로 받고 여기서 바꾼다.
+const COMPARE_SPANS = { week: 'weekly', month: 'daily', year: 'monthly', fiveYears: 'yearly' };
+
 function generatedAt() {
   return new Date().toISOString();
 }
@@ -484,23 +490,25 @@ const TOOLS = [
   {
     name: 'ft_compare_periods',
     title: '기간 비교',
-    description: '이번 기간과 직전 기간(일·주·월·연)의 수입·지출·순수입과 차이를 돌려준다. date 를 주면 그 날이 든 기간이 기준이다.',
+    description: '이번 주·달·해(또는 최근 5년)와 바로 앞 같은 길이 기간의 수입·지출·순수입과 차이를 돌려준다. date 를 주면 그 날이 든 기간이 기준이다. current/previous 에 실제 비교한 구간 이름이 나온다.',
     inputSchema: {
       type: 'object',
       properties: {
-        period: { type: 'string', enum: ['daily', 'weekly', 'monthly', 'yearly'] },
+        span: { type: 'string', enum: Object.keys(COMPARE_SPANS), description: 'week=이번 주 vs 지난주, month=이번 달 vs 지난달, year=올해 vs 작년, fiveYears=최근 5년 vs 그 앞 5년' },
         date: { ...YMD, description: '기준일. 없으면 오늘' },
       },
-      required: ['period'],
+      required: ['span'],
       additionalProperties: false,
     },
     annotations: READ_ONLY,
     write: false,
     async handler(client, args) {
-      const res = await client.get(`/api/transactions/period-comparison${query({ period: args.period, date: args.date })}`);
+      const period = COMPARE_SPANS[args.span];
+      if (!period) throw new Error(`span 은 ${Object.keys(COMPARE_SPANS).join(', ')} 중 하나여야 합니다.`);
+      const res = await client.get(`/api/transactions/period-comparison${query({ period, date: args.date })}`);
       const s = (res && res.summary) || {};
       return {
-        period: args.period,
+        span: args.span,
         anchorDate: res && res.anchorDate,
         current: res && res.currentLabel,
         previous: res && res.previousLabel,

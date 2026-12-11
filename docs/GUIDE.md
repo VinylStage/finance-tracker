@@ -305,7 +305,7 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 - `ft_search_transactions`: 거래 검색(기간·카테고리·가맹점·금액·결제수단). 한 번에 100건까지
 - `ft_monthly_totals`: 한 해의 월별 수입·지출
 - `ft_category_breakdown`: 기간 안의 카테고리별 지출과 비중
-- `ft_compare_periods`: 이번 기간과 직전 기간(일·주·월·연) 비교
+- `ft_compare_periods`: 이번 주·달·해와 바로 앞 기간 비교
 - `ft_cashflow`: 최근 기간별 수입·지출 흐름
 - `ft_budget_vs_actual`: 원하는 달의 예산 대비 지출
 - `ft_top_merchants`: 기간 안에서 많이 쓴 가맹점
