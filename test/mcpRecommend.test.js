@@ -29,6 +29,7 @@ describe('A. 말 조각과 해외 여부', () => {
     const t = rec.purchaseTokens('테스트25 편의점 3만원에 3개월 10,000원');
     assert.ok(t.includes('테스트25'));
     assert.ok(!t.some((x) => /만원|개월|10,000/.test(x)));
+    assert.deepEqual(rec.purchaseTokens('3개월 할부로 테스트25'), ['테스트25']);
   });
 
   test('A-2. 해외 말이 있으면 그 말을 돌려준다', () => {

@@ -52,7 +52,8 @@ function purchaseTokens(text) {
     const p = PARTICLES.find((x) => t.length > x.length + 1 && t.endsWith(x));
     const stripped = p ? t.slice(0, -p.length) : null;
     // «20만원에» 처럼 조사가 붙은 금액도 뺀다.
-    if (stripped && AMOUNT_RE.test(norm(stripped))) continue;
+    // «할부로» «카드로» 처럼 조사가 붙은 질문 말도 뺀다.
+    if (stripped && (AMOUNT_RE.test(norm(stripped)) || STOPWORDS.has(norm(stripped)))) continue;
     add(t);
     if (stripped) add(stripped);
   }
