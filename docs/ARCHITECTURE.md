@@ -218,6 +218,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 자연어 해석(#745)은 브리지 안의 순수 함수다: 기간 `mcp/period.js`, 분류·가맹점 후보 `mcp/resolve.js`(별칭 사전은 코드 상수).
   «오늘» 은 브리지 프로세스의 로컬 날짜다(루프백만 허용하므로 앱과 같은 기기). 합계는 `GET /api/transactions/summary/spending` 이 낸다
 - MCP Prompts(`mcp/prompts.js`)는 툴 호출 순서를 적은 문장이고 데이터를 읽지 않는다
+- 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
+  앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
+  말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
