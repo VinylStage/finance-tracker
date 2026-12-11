@@ -6,18 +6,25 @@
 // 파일을 따로 받는 것보다 입력이 끊기지 않는다. 대신 카드사 명세서와 다른 점이
 // 있어 그대로 넣으면 틀린다:
 //
-// - 승인번호가 없다 → 중복은 (날짜, 금액, 결제수단) **개수**로 본다. 같은 날 같은
-//   금액을 두 번 결제한 것이 실제로 있으므로 "있으면 건너뜀" 이 아니라 기존 건수만큼만
-//   건너뛴다.
-// - 할부 정보가 없다. 할부 구매가 구매일에 전체 금액으로 한 번 나온다. 할부의 정본은
-//   installments 행이고(#269 B안) 거래에는 청구 회차만 파생된다. 그래서 등록된 할부와
-//   (결제수단, 구매일, 총액)이 맞는 행은 넣지 않는다. 등록 안 된 새 할부는 구별할 수
-//   없다 — 카드사 청구서로 확인해 할부로 등록하는 것은 사용자 몫이다(GUIDE).
-// - 환불이 별도 행(지출인데 양수 금액)으로 나온다. 같은 파일의 앞선 결제와 짝이 맞으면
-//   둘 다 넣지 않고, 짝이 없으면(원 결제가 이미 앱에 있는 경우 등) 음수로 넣는다.
-// - 반복 규칙이 만든 거래(origin='recurring')는 예상 청구일에 찍혀 실제 결제일과
-//   며칠 어긋난다. 같은 결제수단·금액이고 ±RECURRING_WINDOW_DAYS 안이면 이미 있는
-//   것으로 본다.
+// - 승인번호가 없다 → 기존 거래와는 (결제수단, 금액, 날짜 ±1일)로 맞춘다. 앱에 손으로
+//   넣은 날짜가 매입일·승인일 차이로 하루 어긋나는 경우가 실데이터에 있다. 기존 거래
+//   하나는 파일 행 하나에만 쓰인다 — 같은 날 같은 금액을 두 번 결제한 것을 지우지 않는다.
+//   반복 규칙이 만든 거래(origin='recurring')는 예상일에 찍혀 ±RECURRING_WINDOW_DAYS 로 본다.
+//   「마지막 입력일 이후만」 같은 기준일은 두지 않는다. 앱 기록이 띄엄띄엄이라 기준일이
+//   있으면 그 앞의 빈 기간이 끝내 채워지지 않는다(#818).
+// - 할부 정보가 없다. 할부 구매가 구매일에 총액으로 한 번 나오기도 하고, 간편결제 할부는
+//   매달 청구액으로 나오기도 한다. 할부의 정본은 installments 행이고(#269 B안) 거래에는
+//   청구 회차만 파생된다. 그래서 등록된 할부와 (결제수단, 구매일, 총액)이 맞거나,
+//   (결제수단, 월 청구액)이 맞고 날짜가 그 할부의 구매월~마지막 청구월 안이면 넣지 않는다.
+//   등록 안 된 새 할부는 구별할 수 없다 — 청구서로 확인해 등록하는 것은 사용자 몫이다(GUIDE).
+// - 환불이 별도 행(지출인데 양수 금액)으로 나온다. 같은 파일의 앞선 결제(같은 결제수단 우선,
+//   없으면 다른 결제수단)와 짝이 맞으면 둘 다 넣지 않는다. 짝이 없으면 앱에 이미 있는 같은
+//   결제수단·금액의 결제(90일 안)를 찾아 있으면 음수로 넣고, 그것도 없으면 넣지 않고
+//   목록(unpairedRefunds)으로 돌려준다. 캐시백·부분 취소를 지출 감소로 넣으면 그 달 지출이
+//   음수까지 내려간다.
+// - 간편결제는 연결된 카드 결제와 같은 돈이 두 줄로 나온다. 카드가 아닌 결제수단(유형이
+//   신용·체크가 아닌 것)으로 매핑된 행은 같은 날·같은 금액의 카드 결제가 파일이나 앱에
+//   있으면 넣지 않는다(paid_by_card).
 //
 // 이 서비스는 계획만 세우고(planImport) 쓰기는 applyPlan 한 곳에서 한다.
 // 미리보기와 실행이 같은 계획을 쓰므로 건수가 어긋나지 않는다.
@@ -35,7 +42,10 @@ const RECURRING_WINDOW_DAYS = 3;
 // 자동 매핑에서 빼지 않으면 "체크카드" 가 들어간 모든 결제수단이 여기에 붙는다.
 const GENERIC_CARD_KEYS = new Set(['신용', '체크']);
 
-const SKIP_REASONS = ['before_cutoff', 'refund_pair', 'installment', 'recurring', 'duplicate'];
+const REFUND_LOOKBACK_DAYS = 90;
+const CARD_TYPES = new Set(['신용', '체크']);
+
+const SKIP_REASONS = ['before_since', 'refund_pair', 'refund_unpaired', 'installment', 'recurring', 'duplicate', 'paid_by_card'];
 
 function cellText(v) {
   return v == null ? '' : String(v).trim();
@@ -194,17 +204,35 @@ function buildMemo(row) {
   return parts.join(' · ');
 }
 
-// 같은 파일 안의 환불(양수)을 그 앞의 같은 결제수단·같은 금액 결제와 짝짓는다.
-// 가장 가까운 앞선 결제를 고른다. 짝지어진 두 행은 넣지 않는다.
+function monthOf(isoDate) {
+  return isoDate.slice(0, 7);
+}
+
+function addMonths(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${pad2((t % 12) + 1)}`;
+}
+
+function byDateLine(a, b) {
+  return a.date === b.date ? a.line - b.line : (a.date < b.date ? -1 : 1);
+}
+
+// 같은 파일 안의 환불(양수)을 앞선 같은 금액 결제와 짝짓는다. 같은 결제수단을 먼저,
+// 없으면 다른 결제수단에서 가장 가까운 앞선 결제를 고른다(간편결제로 사고 카드로
+// 환불되는 경우). 짝지어진 두 행은 넣지 않는다.
 function pairRefunds(rows) {
   const paired = new Set();
-  const refunds = rows.filter((r) => r.rawAmount > 0);
+  const refunds = rows.filter((r) => r.rawAmount > 0).sort(byDateLine);
   for (const refund of refunds) {
     let best = null;
-    for (const r of rows) {
-      if (r.rawAmount !== -refund.rawAmount || r.pmId !== refund.pmId) continue;
-      if (paired.has(r) || r.date > refund.date) continue;
-      if (!best || r.date > best.date) best = r;
+    for (const samePmOnly of [true, false]) {
+      for (const r of rows) {
+        if (r.rawAmount !== -refund.rawAmount || paired.has(r) || r.date > refund.date) continue;
+        if (samePmOnly && r.pmId !== refund.pmId) continue;
+        if (!best || r.date > best.date) best = r;
+      }
+      if (best) break;
     }
     if (best) { paired.add(best); paired.add(refund); }
   }
@@ -218,8 +246,8 @@ function emptyMethodSummary(method, resolution) {
     method,
     paymentMethod: resolution.pm ? resolution.pm.name : null,
     paymentMethodId: resolution.pm ? resolution.pm.id : null,
+    paymentMethodType: resolution.pm ? resolution.pm.type : null,
     mapping: resolution.reason,
-    cutoff: null,
     rows: 0,
     new: 0,
     newAmount: 0,
@@ -232,98 +260,151 @@ function loadReference() {
   return {
     paymentMethods: db.prepare('SELECT id, name, type FROM payment_methods').all(),
     categories: db.prepare('SELECT id, major_type, name FROM categories').all(),
-    cutoffStmt: db.prepare(
-      "SELECT MAX(date) AS d FROM transactions WHERE payment_method_id = ? AND COALESCE(origin, 'manual') = 'manual'"
-    ),
-    existingCountStmt: db.prepare(
-      'SELECT COUNT(*) AS c FROM transactions WHERE payment_method_id = ? AND date = ? AND amount = ?'
+    existingStmt: db.prepare(
+      "SELECT id, date, amount, COALESCE(origin, 'manual') AS origin FROM transactions WHERE payment_method_id = ? AND date BETWEEN ? AND ?"
     ),
     installmentsStmt: db.prepare(
-      'SELECT id, purchase_date, total_amount FROM installments WHERE payment_method_id = ?'
+      'SELECT id, purchase_date, total_amount, months, monthly_amount, fee_per_month, start_billing_month FROM installments WHERE payment_method_id = ?'
     ),
-    recurringStmt: db.prepare(
-      "SELECT id, date, amount FROM transactions WHERE payment_method_id = ? AND origin = 'recurring' AND date >= ?"
-    ),
+    cardTxCountStmt: db.prepare(`
+      SELECT COUNT(*) AS c FROM transactions t JOIN payment_methods p ON p.id = t.payment_method_id
+      WHERE t.date = ? AND t.amount = ? AND p.type IN ('신용', '체크')`),
   };
+}
+
+// 기존 거래 중 이 행과 같은 결제로 볼 것을 하나 고른다. 날짜가 가까운 것을 먼저 쓴다.
+function takeExisting(existing, used, r, amount) {
+  let best = null;
+  let bestDays = Infinity;
+  for (const t of existing) {
+    if (used.has(t.id) || t.amount !== amount) continue;
+    const days = daysBetween(t.date, r.date);
+    const window = t.origin === 'recurring' ? RECURRING_WINDOW_DAYS : 1;
+    if (days <= window && days < bestDays) { best = t; bestDays = days; }
+  }
+  if (best) used.add(best.id);
+  return best;
+}
+
+function takeInstallment(installments, used, r, amount) {
+  const month = monthOf(r.date);
+  for (const i of installments) {
+    if (used.has(`t${i.id}`) || i.purchase_date !== r.date || i.total_amount !== amount) continue;
+    used.add(`t${i.id}`);
+    return i;
+  }
+  // 월 청구액은 매달 같은 금액이 나오므로 할부 하나가 여러 행을 덮는다(달마다 한 번).
+  for (const i of installments) {
+    const monthly = [i.monthly_amount, i.monthly_amount + (i.fee_per_month || 0)];
+    if (!monthly.includes(amount)) continue;
+    const first = monthOf(i.purchase_date);
+    const last = addMonths(i.start_billing_month, i.months - 1);
+    const key = `m${i.id}:${month}`;
+    if (month < first || month > last || used.has(key)) continue;
+    used.add(key);
+    return i;
+  }
+  return null;
 }
 
 /**
  * 파싱된 지출 행 → 넣을 행과 결제수단별 요약. DB 를 바꾸지 않는다.
  * @param {{expenses: object[]}} parsed
  * @param {{paymentMethods?: object, categories?: object}} overrides 로컬 매핑 파일 내용
+ * @param {{since?: string}} options since(YYYY-MM-DD) 이전 행은 넣지 않는다
  */
-function planImport(parsed, overrides = {}) {
+function planImport(parsed, overrides = {}, options = {}) {
   const ref = loadReference();
+  const since = options.since || null;
   const byMethod = new Map();
   const toInsert = [];
+  const unpairedRefunds = [];
 
   for (const row of parsed.expenses) {
     if (!byMethod.has(row.method)) {
       const resolution = resolveMethod(row.method, ref.paymentMethods, overrides.paymentMethods);
-      const summary = emptyMethodSummary(row.method, resolution);
-      if (resolution.pm) summary.cutoff = ref.cutoffStmt.get(resolution.pm.id).d || null;
-      byMethod.set(row.method, { summary, rows: [] });
+      byMethod.set(row.method, { summary: emptyMethodSummary(row.method, resolution), rows: [] });
     }
     const entry = byMethod.get(row.method);
     entry.summary.rows++;
-    entry.rows.push({ ...row, pmId: entry.summary.paymentMethodId });
-  }
-
-  // 판정은 **앱 결제수단 단위**로 한다. 뱅크샐러드 결제수단 여러 개(같은 카드사의 카드
-  // 두 장)가 한 결제수단으로 모이면, 기준일·할부·반복 거래·기존 건수를 같이 나눠 써야
-  // 한 거래를 두 번 건너뛰거나 두 번 넣지 않는다. 건수는 원래 뱅크샐러드 결제수단에 센다.
-  const byPm = new Map();
-  for (const { summary, rows } of byMethod.values()) {
-    if (!summary.paymentMethodId) continue;
-    if (!byPm.has(summary.paymentMethodId)) byPm.set(summary.paymentMethodId, []);
-    byPm.get(summary.paymentMethodId).push(...rows);
+    entry.rows.push({ ...row, pmId: entry.summary.paymentMethodId, pmType: entry.summary.paymentMethodType });
   }
   const summaryOf = (r) => byMethod.get(r.method).summary;
 
-  for (const [pmId, rows] of byPm) {
-    const cutoff = ref.cutoffStmt.get(pmId).d || null;
-
-    // 기준일 **이전** 은 이미 앱에 있는 기간이다. 기준일 당일은 일부만 들어 있을 수
-    // 있어 아래 개수 기준 중복 판정에 맡긴다.
-    const live = [];
+  const live = [];
+  for (const { summary, rows } of byMethod.values()) {
+    if (!summary.paymentMethodId) continue;
     for (const r of rows) {
-      if (cutoff && r.date < cutoff) summaryOf(r).skipped.before_cutoff++;
+      if (since && r.date < since) summary.skipped.before_since++;
       else live.push(r);
     }
+  }
 
-    const paired = pairRefunds(live);
-    for (const r of paired) summaryOf(r).skipped.refund_pair++;
+  const paired = pairRefunds(live);
+  for (const r of paired) summaryOf(r).skipped.refund_pair++;
 
+  // 간편결제 대조용: 파일 안 카드 결제의 (날짜, 금액)별 개수.
+  const fileCardCount = new Map();
+  for (const r of live) {
+    if (r.rawAmount < 0 && CARD_TYPES.has(r.pmType)) {
+      const k = `${r.date}|${-r.rawAmount}`;
+      fileCardCount.set(k, (fileCardCount.get(k) || 0) + 1);
+    }
+  }
+  const crossUsed = new Map();
+
+  // 카드 결제수단을 먼저 판정한다. 간편결제 행이 카드 결제와 겹치는지 볼 때 카드 쪽은
+  // 이미 정해져 있어야 한다.
+  const byPm = new Map();
+  for (const r of live) {
+    if (paired.has(r)) continue;
+    if (!byPm.has(r.pmId)) byPm.set(r.pmId, []);
+    byPm.get(r.pmId).push(r);
+  }
+  const pmOrder = [...byPm.keys()].sort((a, b) => {
+    const ca = CARD_TYPES.has(byPm.get(a)[0].pmType) ? 0 : 1;
+    const cb = CARD_TYPES.has(byPm.get(b)[0].pmType) ? 0 : 1;
+    return ca - cb || a - b;
+  });
+
+  for (const pmId of pmOrder) {
+    const rows = byPm.get(pmId).sort(byDateLine);
+    const isCard = CARD_TYPES.has(rows[0].pmType);
+    const minDate = shiftDays(rows[0].date, -REFUND_LOOKBACK_DAYS);
+    const maxDate = shiftDays(rows[rows.length - 1].date, RECURRING_WINDOW_DAYS);
+    const existing = ref.existingStmt.all(pmId, minDate, maxDate);
+    const usedExisting = new Set();
     const installments = ref.installmentsStmt.all(pmId);
     const usedInstallments = new Set();
-    const minDate = live.reduce((m, r) => (m && m < r.date ? m : r.date), null);
-    // 반복 거래가 실제 결제보다 며칠 앞설 수 있어 창 크기만큼 앞에서부터 읽는다.
-    const recurring = minDate ? ref.recurringStmt.all(pmId, shiftDays(minDate, -RECURRING_WINDOW_DAYS)) : [];
-    const usedRecurring = new Set();
-    const seenKeys = new Map();
 
-    const ordered = live.filter((r) => !paired.has(r)).sort((a, b) =>
-      a.date === b.date ? a.line - b.line : (a.date < b.date ? -1 : 1));
-
-    for (const r of ordered) {
+    for (const r of rows) {
       const summary = summaryOf(r);
       const amount = -r.rawAmount; // 지출 → 양수, 환불 → 음수
-      if (amount > 0) {
-        const inst = installments.find((i) =>
-          !usedInstallments.has(i.id) && i.purchase_date === r.date && i.total_amount === amount);
-        if (inst) { usedInstallments.add(inst.id); summary.skipped.installment++; continue; }
 
-        const rec = recurring.find((t) =>
-          !usedRecurring.has(t.id) && t.amount === amount && daysBetween(t.date, r.date) <= RECURRING_WINDOW_DAYS);
-        if (rec) { usedRecurring.add(rec.id); summary.skipped.recurring++; continue; }
-      }
-
-      const key = `${r.date}|${amount}`;
-      const seen = (seenKeys.get(key) || 0) + 1;
-      seenKeys.set(key, seen);
-      if (seen <= ref.existingCountStmt.get(pmId, r.date, amount).c) {
-        summary.skipped.duplicate++;
-        continue;
+      if (amount < 0) {
+        // 짝 없는 환불: 앱에 원 결제가 있으면 음수로 넣고, 없으면 사용자에게 넘긴다.
+        const original = existing.find((t) => !usedExisting.has(t.id) && t.amount === -amount
+          && t.date <= r.date && daysBetween(t.date, r.date) <= REFUND_LOOKBACK_DAYS);
+        if (!original) {
+          summary.skipped.refund_unpaired++;
+          unpairedRefunds.push({ method: r.method, date: r.date, amount, merchant: r.merchant });
+          continue;
+        }
+        usedExisting.add(original.id);
+      } else {
+        if (takeInstallment(installments, usedInstallments, r, amount)) { summary.skipped.installment++; continue; }
+        const hit = takeExisting(existing, usedExisting, r, amount);
+        if (hit) { summary.skipped[hit.origin === 'recurring' ? 'recurring' : 'duplicate']++; continue; }
+        if (!isCard) {
+          const k = `${r.date}|${amount}`;
+          const available = Math.max(fileCardCount.get(k) || 0, ref.cardTxCountStmt.get(r.date, amount).c);
+          const usedCount = crossUsed.get(k) || 0;
+          if (usedCount < available) {
+            crossUsed.set(k, usedCount + 1);
+            summary.skipped.paid_by_card++;
+            continue;
+          }
+        }
       }
 
       summary.new++;
@@ -342,21 +423,27 @@ function planImport(parsed, overrides = {}) {
 
   const methods = [...byMethod.values()].map((e) => e.summary);
   const unmapped = methods.filter((m) => !m.paymentMethodId).map((m) => ({ method: m.method, rows: m.rows, reason: m.mapping }));
-  const totals = { new: 0, newAmount: 0, categorized: 0 };
+  const totals = { new: 0, newAmount: 0, categorized: 0, byMonth: {} };
   for (const t of toInsert) {
     totals.new++;
     totals.newAmount += t.amount;
     if (t.category_id) totals.categorized++;
+    const m = monthOf(t.date);
+    if (!totals.byMonth[m]) totals.byMonth[m] = { count: 0, amount: 0 };
+    totals.byMonth[m].count++;
+    totals.byMonth[m].amount += t.amount;
   }
   return {
     toInsert,
     summary: {
+      since,
       expenseRows: parsed.expenses.length,
       otherTypeRows: parsed.otherTypes || 0,
       zeroAmountRows: parsed.zeroAmount || 0,
       invalid: parsed.invalid || [],
       methods: methods.filter((m) => m.paymentMethodId),
       unmapped,
+      unpairedRefunds,
       totals,
     },
   };

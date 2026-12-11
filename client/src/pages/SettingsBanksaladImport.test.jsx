@@ -25,10 +25,11 @@ const PREVIEW = {
   invalid: [],
   totals: { new: 12345, newAmount: 98765, categorized: 10 },
   methods: [{
-    method: '가나 합성카드', paymentMethod: '가나카드', cutoff: '2026-10-19', new: 12345, newAmount: 98765,
-    skipped: { before_cutoff: 20, refund_pair: 2, installment: 1, recurring: 0, duplicate: 0 },
+    method: '가나 합성카드', paymentMethod: '가나카드', new: 12345, newAmount: 98765,
+    skipped: { before_since: 0, refund_pair: 2, refund_unpaired: 1, installment: 1, recurring: 0, duplicate: 20, paid_by_card: 0 },
   }],
   unmapped: [{ method: '합성 페이머니', rows: 3, reason: 'not_card' }],
+  unpairedRefunds: [{ method: '가나 합성카드', date: '2026-11-05', amount: -140000, merchant: '합성 캐시백' }],
 };
 
 const xlsx = () => new File(['bin'], 'banksalad.xlsx', {
@@ -65,7 +66,9 @@ describe('뱅크샐러드 가져오기', () => {
   it('결제수단별 신규와 건너뜀 사유, 넣지 않는 결제수단을 보여 준다', async () => {
     raw.mockResolvedValue(PREVIEW);
     const sec = await upload();
-    expect(await sec.findByText(/이미 있는 기간 20/)).toBeTruthy();
+    expect(await sec.findByText(/이미 있음 20/)).toBeTruthy();
+    expect(sec.getByText(/짝 없는 환불 1/)).toBeTruthy();
+    expect(sec.getByText(/2026-11-05 합성 캐시백 -140,000원/)).toBeTruthy();
     expect(sec.getByText(/결제·환불 짝 2/)).toBeTruthy();
     expect(sec.getByText(/등록된 할부 1/)).toBeTruthy();
     expect(sec.getByText(/합성 페이머니\(3건\)/)).toBeTruthy();
