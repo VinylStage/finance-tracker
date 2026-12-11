@@ -503,6 +503,46 @@ router.delete('/:id', (req, res) => {
 });
 
 // GET /api/transactions/summary/dashboard — 대시보드 집계
+// 예산 대비 지출과 상위 가맹점은 대시보드(이번 달 고정)와 기간 지정 조회(#740)가
+// 같은 쿼리를 쓴다. 문자열을 두 번 적으면 한쪽만 고쳐진다(FND-13 유형) — 그러면
+// 화면 숫자와 MCP 툴 숫자가 어긋난다.
+//
+// 기간은 [start, endExclusive) 다.
+//
+// 예산 대비 지출은 EXPENSE_ROW 를 걸지 않는다. 대시보드가 원래 그렇게 셌다 —
+// 할부 회차·부채 이자 파생 거래도 그 카테고리 예산을 쓴 것으로 본다.
+function budgetStatusInRange(start, endExclusive) {
+  return db.prepare(`
+    SELECT c.name, c.major_type, c.monthly_budget,
+      COALESCE(SUM(t.amount),0) AS spent
+    FROM categories c
+    LEFT JOIN transactions t ON t.category_id = c.id AND t.date >= ? AND t.date < ?
+    WHERE c.is_active = 1 AND c.monthly_budget > 0
+    GROUP BY c.id
+  `).all(start, endExclusive);
+}
+
+function topMerchantsInRange(start, endExclusive, limit) {
+  return db.prepare(`
+    SELECT t.merchant AS merchant, SUM(t.amount) AS total, COUNT(*) AS count
+    FROM transactions t
+    JOIN categories c ON t.category_id = c.id
+    WHERE t.date >= ? AND t.date < ? AND c.major_type != '수입'
+      AND ${EXPENSE_ROW}
+      AND t.merchant IS NOT NULL AND t.merchant != ''
+    GROUP BY t.merchant
+    ORDER BY total DESC
+    LIMIT ?
+  `).all(start, endExclusive, limit);
+}
+
+// 하루 뒤 날짜. 포함 끝(to)을 배타 끝으로 바꿀 때 쓴다.
+function nextDay(ymd) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + 1));
+  return dt.toISOString().slice(0, 10);
+}
+
 router.get('/summary/dashboard', (req, res) => {
   try {
     const now = new Date();
@@ -539,14 +579,7 @@ router.get('/summary/dashboard', (req, res) => {
       WHERE month = ?
     `).get(thisMonth).total;
 
-    const budgets = db.prepare(`
-      SELECT c.name, c.major_type, c.monthly_budget,
-        COALESCE(SUM(t.amount),0) AS spent
-      FROM categories c
-      LEFT JOIN transactions t ON t.category_id = c.id AND t.date >= ? AND t.date < ?
-      WHERE c.is_active = 1 AND c.monthly_budget > 0
-      GROUP BY c.id
-    `).all(monthStart, monthEnd);
+    const budgets = budgetStatusInRange(monthStart, monthEnd);
 
     // 카테고리별 지출 분석 (도넛 차트용)
     //
@@ -608,17 +641,7 @@ router.get('/summary/dashboard', (req, res) => {
     });
 
     // 이번 달 상위 5 가맹점
-    const topMerchants = db.prepare(`
-      SELECT t.merchant AS merchant, SUM(t.amount) AS total
-      FROM transactions t
-      JOIN categories c ON t.category_id = c.id
-      WHERE t.date >= ? AND t.date < ? AND c.major_type != '수입'
-        AND ${EXPENSE_ROW}
-        AND t.merchant IS NOT NULL AND t.merchant != ''
-      GROUP BY t.merchant
-      ORDER BY total DESC
-      LIMIT 5
-    `).all(monthStart, monthEnd);
+    const topMerchants = topMerchantsInRange(monthStart, monthEnd, 5);
 
     res.json({
       thisMonth, income, expense,
@@ -626,6 +649,37 @@ router.get('/summary/dashboard', (req, res) => {
       installmentsDue, revolvingPaid, budgets,
       categoryBreakdown, dailyTrend, weeklyTrend, monthlyTrend, topMerchants,
     });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/budget-status?month=YYYY-MM — 월 지정 예산 대비 지출(#740)
+//
+// 대시보드의 budgets 와 같은 계산이다. 대시보드는 이번 달만 주므로 지난달을 볼 수 없었다.
+// month 가 없으면 이번 달이다.
+router.get('/summary/budget-status', (req, res) => {
+  try {
+    const month = req.query.month || localYMD().slice(0, 7);
+    const period = resolvePeriod({ month });
+    if (period.error) return res.status(400).json({ error: period.error });
+    const [start, endExclusive] = monthBounds(month);
+    res.json({ month, data: budgetStatusInRange(start, endExclusive) });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/top-merchants?from=&to=&limit= — 기간 지정 상위 가맹점(#740)
+//
+// 대시보드 topMerchants 와 같은 계산이다(지출 규칙 EXPENSE_ROW 적용). to 는 포함이다.
+router.get('/summary/top-merchants', (req, res) => {
+  try {
+    const period = resolvePeriod(req.query);
+    if (period.error) return res.status(400).json({ error: period.error });
+    if (!period.from || !period.to) return res.status(400).json({ error: '조회할 기간을 선택해 주세요.' });
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 10, 1), 50);
+    res.json({ data: topMerchantsInRange(period.from, nextDay(period.to), limit) });
   } catch (e) {
     serverError(res, e, 'transactions');
   }
