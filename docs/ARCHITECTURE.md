@@ -222,6 +222,10 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
   앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
   말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
+- 미분류 가맹점 분류(#746): 분류는 AI 가 고르고 앱은 판단하지 않는다. `ft_list_uncategorized` → `ft_categorize_preview`(DB 불변) →
+  사용자 확인 → `ft_categorize_apply`(쓰기 게이트). 서버는 `routes/merchantCategories.js` + `services/merchantCategorize.js` 로,
+  기존 프리뷰 토큰 패턴(ADR 0008, 지시를 다시 받아 재계산한 지문 비교)을 따른다. `remember` 는 `merchant_category_map.source='llm_confirmed'`
+  로 적고, 등급은 manual > llm_confirmed > kakao > history(`canOverwrite`). 지금 이 매핑을 읽어 임포트에 자동 적용하는 경로는 없다
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
