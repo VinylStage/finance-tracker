@@ -25,6 +25,12 @@ describe('A. 말 조각과 해외 여부', () => {
     assert.ok(!t.includes('카드'));
   });
 
+  test('A-1b. 숫자가 든 가맹점 이름은 남기고 금액·개월 수만 뺀다', () => {
+    const t = rec.purchaseTokens('테스트25 편의점 3만원에 3개월 10,000원');
+    assert.ok(t.includes('테스트25'));
+    assert.ok(!t.some((x) => /만원|개월|10,000/.test(x)));
+  });
+
   test('A-2. 해외 말이 있으면 그 말을 돌려준다', () => {
     assert.equal(rec.detectOverseas('해외직구 신발'), '해외');
     assert.equal(rec.detectOverseas('Amazon 책'), 'amazon');
@@ -44,6 +50,13 @@ describe('B. 가맹점 고르기', () => {
   test('B-2. 같은 점수의 다른 가맹점이 여럿이면 ambiguous', () => {
     const m = rec.pickMerchant(['테스트마트'], MERCHANTS, CATS);
     assert.equal(m.ambiguous, true);
+  });
+
+  test('B-2b. 해외 단서 말은 가맹점 후보가 아니다', () => {
+    const m = rec.pickMerchant(rec.purchaseTokens('테스트몰 해외직구'), MERCHANTS, CATS);
+    assert.equal(m.token, '테스트몰');
+    const n = rec.pickMerchant(rec.purchaseTokens('테스트25 장보기'), ['테스트25 1호점'], CATS);
+    assert.equal(n.stored, '테스트25 1호점');
   });
 
   test('B-3. 저장된 가맹점이 없으면 stored 는 null 이고 말 그대로 쓴다', () => {
@@ -126,7 +139,18 @@ describe('D. 카드별 설명', () => {
   });
 
   test('D-5. 실적 조건 없는 카드', () => {
-    assert.equal(rec.thresholdText({ required: null }), '전월실적 조건이 없다');
+    assert.equal(rec.thresholdText({ required: null, met: true }), '전월실적 조건이 없다');
+  });
+
+  test('D-6. 기준액 없이 구간만 있는 카드가 미달 구간이면 미달이라고 말한다', () => {
+    const text = rec.thresholdText({
+      required: null, met: false, spend: 0, nextTier: { label: '30만 이상' }, toNextTier: 300000,
+      period: { from: '2026-01-01', to: '2026-01-31' },
+    }, '2026-02');
+    assert.match(text, /미달 구간/);
+    assert.match(text, /30만 이상/);
+    assert.match(text, /300,000원/);
+    assert.match(rec.thresholdText({ required: null, met: true, tier: { label: '30만 이상' } }, '2026-02'), /구간 «30만 이상»/);
   });
 });
 
@@ -136,11 +160,12 @@ describe('E. 실적을 채우는 결제와 할부 정책', () => {
     { cardProductId: 2, issuer: 'B', productName: '카드2', isActive: true, met: false, threshold: 300000, shortfall: 250000 },
     { cardProductId: 3, issuer: 'C', productName: '카드3', isActive: true, met: true, threshold: 300000, shortfall: 0, nextTier: { label: '50만 이상' }, toNextTier: 80000 },
     { cardProductId: 4, issuer: 'D', productName: '카드4', isActive: false, met: false, threshold: 300000, shortfall: 10000 },
+    { cardProductId: 5, issuer: 'E', productName: '카드5', isActive: true, met: false, threshold: null, shortfall: 0, nextTier: { label: '10만 이상' }, toNextTier: 100000 },
   ];
 
   test('E-1. 이 결제로 실적을 채우거나 구간이 오르는 활성 카드만 정보로 낸다', () => {
     const out = rec.alsoConsiderOf(rows, 100000, '2026-03');
-    assert.deepEqual(out.map((o) => [o.cardProductId, o.kind]), [[1, 'meets-threshold'], [3, 'next-tier']]);
+    assert.deepEqual(out.map((o) => [o.cardProductId, o.kind]), [[1, 'meets-threshold'], [3, 'next-tier'], [5, 'meets-tier']]);
     assert.match(out[0].text, /2026-03 혜택/);
   });
 

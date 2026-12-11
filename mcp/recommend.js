@@ -23,30 +23,38 @@ const PARTICLES = ['에서', '으로', '에게', '로', '에', '을', '를', '�
 
 // 해외결제로 볼 말. 안 주면 국내로 계산하는 앱 기준(#710)을 말로 뒤집는 것이라
 // 어느 말 때문에 해외로 봤는지 응답에 싣는다.
+// 금액·기간 말만 뺀다. 숫자가 든 가맹점 이름(GS25, 이마트24, 11번가)은 남겨야 한다.
+const AMOUNT_RE = /^[\d,.]+(만|천|백)?(원)?$|^\d+(개월|달|회|일|%|퍼센트)$/;
+
 const OVERSEAS_WORDS = [
   '해외', '직구', '해외결제', '해외직구', '아마존', 'amazon', '알리', '알리익스프레스', 'aliexpress',
   '테무', 'temu', '아이허브', 'iherb', '이베이', 'ebay', '달러', 'usd', '유로', 'eur', '엔화', 'jpy',
 ];
 
+// 해외 단서일 뿐 가맹점 이름이 아닌 말. 가맹점 후보에서 뺀다(«아마존» 같은 이름은 남긴다).
+const OVERSEAS_CLUES = new Set(['해외', '직구', '해외결제', '해외직구', '달러', 'usd', '유로', 'eur', '엔화', 'jpy']);
+
 function purchaseTokens(text) {
   const raw = String(text || '')
     .split(/[\s,.!?·/()]+/)
     .map((t) => t.trim())
-    .filter(Boolean)
-    // 금액·개월 수는 따로 받는다. 숫자가 든 말은 가맹점도 분류도 아니다.
-    .filter((t) => !/\d/.test(t));
+    .filter(Boolean);
   const out = [];
   const seen = new Set();
   const add = (t) => {
     const n = norm(t);
-    if (!n || STOPWORDS.has(n) || seen.has(n)) return;
+    // 금액·개월 수는 따로 받는다.
+    if (!n || STOPWORDS.has(n) || seen.has(n) || AMOUNT_RE.test(n)) return;
     seen.add(n);
     out.push(t);
   };
   for (const t of raw) {
-    add(t);
     const p = PARTICLES.find((x) => t.length > x.length + 1 && t.endsWith(x));
-    if (p) add(t.slice(0, -p.length));
+    const stripped = p ? t.slice(0, -p.length) : null;
+    // «20만원에» 처럼 조사가 붙은 금액도 뺀다.
+    if (stripped && AMOUNT_RE.test(norm(stripped))) continue;
+    add(t);
+    if (stripped) add(stripped);
   }
   return out;
 }
@@ -69,7 +77,7 @@ function isCategoryWord(token, categories) {
  *   stored 는 저장된 가맹점 이름(혜택 규칙 맞추기에 쓴다). 못 찾으면 null 이고 token 을 쓴다.
  */
 function pickMerchant(tokens, merchants, categories = []) {
-  const pool = tokens.filter((t) => !isCategoryWord(t, categories));
+  const pool = tokens.filter((t) => !isCategoryWord(t, categories) && !OVERSEAS_CLUES.has(norm(t)));
   let best = null;
   for (const t of pool) {
     const r = scoreMerchants(t, merchants, 5);
@@ -165,7 +173,15 @@ const CAP_TEXT = {
 function thresholdText(th, benefitMonth) {
   if (!th) return '전월실적 정보를 찾지 못했다';
   const basis = th.period ? `${th.period.from.slice(0, 7)} 달력월 기준` : '전월 달력월 기준';
-  if (th.required === null || th.required === undefined) return '전월실적 조건이 없다';
+  if (th.required === null || th.required === undefined) {
+    // 기준액 없이 구간만 있는 카드. 맨 아래 구간이 «미달» 이면 met=false 다.
+    if (th.met === false) {
+      const next = th.nextTier ? `, «${th.nextTier.label || '다음 구간'}» 까지 ${fmt(th.toNextTier)}` : '';
+      return `전월실적 미달 구간(${basis}: ${fmt(th.spend)}${next})`;
+    }
+    if (th.tier) return `전월실적 구간 «${th.tier.label || '구간'}»(${basis}, ${benefitMonth} 혜택)`;
+    return '전월실적 조건이 없다';
+  }
   if (th.met) return `전월실적 충족(${basis}, ${benefitMonth} 혜택)`;
   return `전월실적 미달(${basis}: ${fmt(th.spend)} / 조건 ${fmt(th.required)}, ${fmt(th.shortfall)} 부족)`;
 }
@@ -218,6 +234,13 @@ function alsoConsiderOf(nextRows, amount, nextMonthLabel) {
         card,
         kind: 'meets-threshold',
         text: `이 결제로 ${card} 의 이번 달 실적이 채워진다(남은 ${fmt(need)}). ${nextMonthLabel} 혜택 조건이다.`,
+      });
+    } else if (!r.met && !r.threshold && r.nextTier && Number(r.toNextTier) > 0 && Number(r.toNextTier) <= amount) {
+      out.push({
+        cardProductId: r.cardProductId,
+        card,
+        kind: 'meets-tier',
+        text: `이 결제로 ${card} 의 이번 달 실적이 미달 구간을 벗어나 «${r.nextTier.label || '다음 구간'}» 이 된다(남은 ${fmt(r.toNextTier)}). ${nextMonthLabel} 혜택 기준이다.`,
       });
     } else if (r.met && r.nextTier && Number(r.toNextTier) > 0 && Number(r.toNextTier) <= amount) {
       out.push({

@@ -318,6 +318,9 @@ function simpleThreshold(r) {
     met: Boolean(r.met),
     shortfall: r.met ? 0 : r.shortfall,
     period: r.period ? { from: r.period.start, to: r.period.end } : null,
+    tier: r.tier || null,
+    nextTier: r.nextTier || null,
+    toNextTier: r.toNextTier ?? 0,
   };
 }
 
