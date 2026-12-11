@@ -26,6 +26,8 @@ before(() => {
   ins.run('2026-01-07', 3000, '테스트가게C', cat, 'manual');
   ins.run('2026-01-09', 5000, '테스트가게E', cat, 'recurring');
 
+  // 직전 요청이 남긴 컨텍스트를 흉내 낸다. 037 은 이것과 상관없이 system 으로 남겨야 한다.
+  db.prepare("UPDATE _audit_context SET actor='user', action_id='prev-request', action_label=NULL WHERE id=1").run();
   db.prepare('DELETE FROM schema_migrations WHERE name = ?').run(NAME);
   runMigrations(db);
 });
@@ -47,6 +49,16 @@ describe('037 origin 통일', () => {
   test('다른 origin 은 그대로다', () => {
     assert.equal(originOf('테스트가게C'), 'manual');
     assert.equal(originOf('테스트가게E'), 'recurring');
+  });
+
+  test('감사 로그는 system 으로 남고, 컨텍스트는 원래대로 돌아간다', () => {
+    const rows = db.prepare(
+      "SELECT actor, action_id FROM audit_log WHERE table_name = 'transactions' AND op = 'UPDATE' AND action_id = 'migration-037'",
+    ).all();
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => r.actor === 'system'));
+    const ctx = db.prepare('SELECT actor, action_id FROM _audit_context WHERE id=1').get();
+    assert.deepEqual({ ...ctx }, { actor: 'user', action_id: 'prev-request' });
   });
 
   test('적용 기록이 남고, 다시 돌려도 바뀌는 것이 없다', () => {
