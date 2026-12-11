@@ -302,6 +302,13 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 - `ft_status`: 앱 상태, 오늘 날짜, 거래가 있는 연도
 - `ft_list_categories`: 카테고리와 월 예산
 - `ft_list_payment_methods`: 결제수단과 카드 상품
+- `ft_search_transactions`: 거래 검색(기간·카테고리·가맹점·금액·결제수단). 한 번에 100건까지
+- `ft_monthly_totals`: 한 해의 월별 수입·지출
+- `ft_category_breakdown`: 기간 안의 카테고리별 지출과 비중
+- `ft_compare_periods`: 이번 주·달·해와 바로 앞 기간 비교
+- `ft_cashflow`: 최근 기간별 수입·지출 흐름
+- `ft_budget_vs_actual`: 원하는 달의 예산 대비 지출
+- `ft_top_merchants`: 기간 안에서 많이 쓴 가맹점
 - `ft_installments`: 할부별 남은 회차·월 청구액·수수료, 이번 달 할부 합계
 - `ft_installment_billing_estimate`: 아직 등록하지 않은 할부의 회차별 청구액 미리보기
 - `ft_revolving`: 리볼빙 월별 이월·청구·수수료, 현재 이월 잔액
@@ -311,6 +318,7 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 
 카드 승인번호와 부채 메모는 어떤 도구도 AI 에 보내지 않습니다.
 
+- 합계는 AI 가 거래를 직접 더하지 않고 앱이 계산한 값을 씁니다. 지출 합계는 화면과 같은 기준이라 할부·리볼빙 결제와 부채 이자는 빠집니다. 할부 청구액은 따로 봅니다. 그래서 카드 명세서 합계와 다를 수 있습니다.
 - 할부 목록을 조회해도 데이터는 바뀌지 않습니다. 진행중/완료는 오늘 날짜로 계산해서 보여 줄 뿐입니다.
 - 할부 청구 미리보기는 계산만 합니다. 할부를 등록하지 않습니다.
 - 마이너스통장 이자 예측은 **추정**입니다. 기록된 금리 이후로는 마지막 금리가 그대로 간다고 보고, 새 인출·상환은 없다고 봅니다. 실제 이자는 은행 명세서가 기준입니다.
