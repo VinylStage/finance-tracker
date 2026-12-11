@@ -4,6 +4,7 @@ const { summarizeBenefit } = require('./benefitSummary');
 const { resolvePeriodText } = require('./period');
 const { scoreCategories, scoreMerchants } = require('./resolve');
 const rec = require('./recommend');
+const budgetLib = require('./budget');
 
 // 툴 정의(ADR 0011).
 //
@@ -1037,6 +1038,68 @@ const TOOLS = [
           spent: won(r.spent),
           ratio: r.monthly_budget ? round2(r.spent / r.monthly_budget) : null,
         })),
+      };
+    },
+  },
+  {
+    name: 'ft_budget_status',
+    title: '예산 점검(월말 추정 포함)',
+    description: '예산이 있는 카테고리마다 사용액·비율·판정(normal/caution/over, 화면과 같은 규칙: 80% 이상 caution, 100% 초과 over)과 월말 추정을 돌려준다. 월말 추정은 이미 정해진 지출(할부 회차·반복거래 예정분)과 지금 속도의 추세 추정을 나눠 싣는다. 푸시 알림이 아니다 — 물었을 때 답하는 점검이다. onlyAtRisk 면 주의·초과(지금 또는 추정)만.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        month: { ...YM, description: 'YYYY-MM. 없으면 이번 달' },
+        onlyAtRisk: { type: 'boolean', description: '주의·초과(지금, 정해진 지출 포함, 월말 추정 중 하나라도)만' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/transactions/summary/budget-projection${query({ month: args.month })}`);
+      const budgetStatus = await budgetLib.loadBudgetStatus();
+      const meta = { state: res.state, daysInMonth: res.daysInMonth, elapsedDays: res.elapsedDays };
+      let rows = ((res && res.data) || []).map((r) => budgetLib.projectCategory(r, meta, budgetStatus));
+      if (args.onlyAtRisk) rows = rows.filter(budgetLib.atRisk);
+      const w = (n) => (n === null || n === undefined ? null : won(n));
+      return {
+        month: res.month,
+        today: res.today,
+        monthState: res.state,
+        daysInMonth: res.daysInMonth,
+        remainingDays: Math.max(0, res.daysInMonth - res.elapsedDays),
+        generatedAt: generatedAt(),
+        basis: BUDGET_BASIS,
+        categories: rows.map((c) => ({
+          categoryId: c.categoryId,
+          category: c.category,
+          majorType: c.majorType,
+          budget: won(c.budget),
+          spent: won(c.spent),
+          ratio: c.ratio,
+          level: c.level,
+          remaining: won(c.remaining),
+          over: won(c.over),
+          projection: {
+            spentToDate: won(c.projection.spentToDate),
+            scheduledAhead: {
+              recordedAhead: won(c.projection.scheduledAhead.recordedAhead),
+              recurring: won(c.projection.scheduledAhead.recurring),
+            },
+            trendAhead: w(c.projection.trendAhead),
+            projectedMonthEnd: w(c.projection.projectedMonthEnd),
+            projectedLevel: c.projection.projectedLevel,
+            committedLevel: c.projection.committedLevel,
+          },
+          dailyAllowanceLeft: w(c.dailyAllowanceLeft),
+        })),
+        assumptions: [
+          '판정 규칙은 화면과 같다: 80% 미만 normal, 80% 이상 100% 이하 caution, 100% 초과 over.',
+          '예산 사용액(spent)은 그 분류에 그 달 날짜로 기록된 거래 전부다(대시보드와 같은 기준). 할부 회차는 항상 «할부회차금»(부채상환) 분류에 잡히므로, 할부로 산 물건의 원래 분류(식비 등) 예산에는 들어가지 않는다.',
+          'scheduledAhead.recordedAhead 는 오늘 뒤 날짜로 이미 기록된 거래다. 추세(trendAhead)는 오늘까지 직접 입력·임포트한 지출의 하루 평균 × 남은 날이다. 할부·반복 거래는 추세에 넣지 않는다.',
+          '반복거래 예정분은 앱에 등록된 활성 규칙 기준이다.',
+          '이번 달이 아니면 추세는 없다(지난달은 0, 다음 달은 모름).',
+        ],
       };
     },
   },

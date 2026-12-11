@@ -223,6 +223,10 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
   앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
   말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
+- 예산 점검(#750) `ft_budget_status` 의 판정 규칙(80%·100%)은 `client/src/lib/budget.js` 한 곳뿐이다. CommonJS 인 브리지는 ESM 인
+  그 파일을 동적 import 로 읽어(`mcp/budget.js`) 화면과 같은 함수로 판정한다. 재료는 `GET /api/transactions/summary/budget-projection` 이
+  «오늘까지 쓴 것 / 오늘 뒤로 기록된 회차 / 반복거래 예정분 / 추세 바탕(manual 만)» 으로 나눠 주고, 월말 추정은 브리지가 계산한다.
+  정해진 지출과 추세를 섞지 않는다. 푸시 알림은 없다(물을 때 답하는 점검)
 - 반복 거래 툴(#744): 조회 3개는 기존 라우트를 감싼다. 등록 툴은 `dryRun` 기본 true 로 `POST /api/recurring-rules/preview` 를 먼저 부른다.
   그 프리뷰는 `recurringCatchup.newRulePreview` 로, 따라잡기와 같은 `windowFor`·`occurrencesBetween` 을 써서 센 수가 실제 생성 수와 같다.
   등록 툴은 따라잡기를 돌리지 않는다(시스템 작업이라 되돌리기 단위가 갈린다). 규칙 삭제 툴은 없다(#681 선행)

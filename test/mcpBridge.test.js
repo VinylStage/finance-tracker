@@ -178,12 +178,12 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 31개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 32개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
       [
-        'ft_budget_vs_actual', 'ft_card_benefits', 'ft_card_billing', 'ft_card_missed_benefit',
+        'ft_budget_status', 'ft_budget_vs_actual', 'ft_card_benefits', 'ft_card_billing', 'ft_card_missed_benefit',
         'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
         'ft_installment_billing_estimate', 'ft_installments',
@@ -1184,6 +1184,142 @@ describe('I. 거래·카테고리 쓰기 툴(#741)', () => {
     await call('ft_undo', { actionId: s.actionId });
     const back = (await api('GET', '/api/categories')).body.find((c) => c.id === food);
     assert.equal(back.monthly_budget, s.before.value);
+  });
+});
+
+describe('J. 예산 점검과 월말 추정(#750)', () => {
+  const J_PORT = PORT + 7;
+  const J_BASE = `http://127.0.0.1:${J_PORT}`;
+  // 날짜에 묶이지 않게 지난달·다음 달은 먼 달을 쓴다. 이번 달 검사는 응답의 today 로 계산한다.
+  const PAST = '2020-03';
+  const FUTURE = '2099-02';
+  let server;
+  let mcp;
+  let food;
+  let household;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${J_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(args) {
+    const res = await mcp.client.callTool({ name: 'ft_budget_status', arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: J_PORT });
+    try {
+      const cats = (await api('GET', '/api/categories')).body;
+      const f = cats.find((c) => c.name === '식비');
+      const h = cats.find((c) => c.name === '생활용품');
+      food = f.id;
+      household = h.id;
+      for (const [c, budget] of [[f, 100000], [h, 50000]]) {
+        const r = await api('PUT', `/api/categories/${c.id}`, {
+          name: c.name, major_type: c.major_type, monthly_budget: budget, is_active: 1,
+        });
+        assert.equal(r.status, 200, r.text);
+      }
+      const pm = await api('POST', '/api/payment-methods', { name: '테스트J결제수단', type: '신용' });
+      assert.equal(pm.status, 201, pm.text);
+      const today = (await api('GET', '/api/transactions/summary/budget-projection')).body.today;
+      for (const [date, amount] of [[`${PAST}-10`, 85000], [`${FUTURE}-10`, 60000], [today, 10000]]) {
+        const tx = await api('POST', '/api/transactions', {
+          date, amount, merchant: '테스트J가게', category_id: food, payment_method_id: pm.body.id, memo: '비밀 메모',
+        });
+        assert.equal(tx.status, 201, tx.text);
+      }
+      const rule = await api('POST', '/api/recurring-rules', {
+        name: '테스트J반복', category_id: food, merchant: '테스트J반복가게', amount: 30000, day_of_month: 5,
+        payment_method_id: pm.body.id, payment_style: '해당없음', freq: 'monthly', interval: 1, starts_on: '2099-01-01',
+      });
+      assert.equal(rule.status, 201, rule.text);
+      mcp = await connect({ config: { baseUrl: J_BASE, writeEnabled: false } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('J-1. 지난달: 판정은 화면 규칙, 추세 0, 월말 추정 = 쓴 돈', async () => {
+    const s = await call({ month: PAST });
+    assert.equal(s.monthState, 'past');
+    assert.equal(s.remainingDays, 0);
+    const c = s.categories.find((x) => x.categoryId === food);
+    assert.equal(c.spent.value, 85000);
+    assert.equal(c.ratio, 0.85);
+    assert.equal(c.level, 'caution');
+    assert.equal(c.remaining.value, 15000);
+    assert.equal(c.projection.trendAhead.value, 0);
+    assert.equal(c.projection.projectedMonthEnd.value, 85000);
+    assert.equal(c.dailyAllowanceLeft, null);
+    assert.ok(s.categories.some((x) => x.categoryId === household), '예산 있는 분류는 지출이 없어도 나온다');
+  });
+
+  test('J-2. onlyAtRisk 면 주의·초과만 남긴다', async () => {
+    const s = await call({ month: PAST, onlyAtRisk: true });
+    assert.deepEqual(s.categories.map((x) => x.categoryId), [food]);
+  });
+
+  test('J-3. 다음 달: 기록된 회차와 반복 예정분을 나눠 싣고, 추세는 모른다', async () => {
+    const s = await call({ month: FUTURE });
+    assert.equal(s.monthState, 'future');
+    const c = s.categories.find((x) => x.categoryId === food);
+    assert.equal(c.spent.value, 60000);
+    assert.equal(c.level, 'normal');
+    assert.equal(c.projection.spentToDate.value, 0);
+    assert.equal(c.projection.scheduledAhead.recordedAhead.value, 60000);
+    assert.equal(c.projection.scheduledAhead.recurring.value, 30000);
+    assert.equal(c.projection.trendAhead, null);
+    assert.equal(c.projection.projectedMonthEnd, null);
+    assert.equal(c.projection.committedLevel, 'caution');
+    // 지금은 normal 이어도 정해진 지출로 주의에 들어가면 onlyAtRisk 에 남는다.
+    const risky = await call({ month: FUTURE, onlyAtRisk: true });
+    assert.deepEqual(risky.categories.map((x) => x.categoryId), [food]);
+  });
+
+  test('J-4. 이번 달: 추세 = 오늘까지 직접 입력 지출의 하루 평균 × 남은 날', async () => {
+    const s = await call({});
+    assert.equal(s.monthState, 'current');
+    const day = Number(s.today.slice(8, 10));
+    assert.equal(s.remainingDays, s.daysInMonth - day);
+    const c = s.categories.find((x) => x.categoryId === food);
+    assert.equal(c.projection.spentToDate.value, 10000);
+    assert.equal(c.projection.trendAhead.value, Math.round(10000 / day * s.remainingDays));
+    if (s.remainingDays > 0) {
+      assert.equal(c.dailyAllowanceLeft.value, Math.floor((100000 - 10000) / s.remainingDays));
+    } else {
+      assert.equal(c.dailyAllowanceLeft, null);
+    }
+  });
+
+  test('J-5. 메모는 내보내지 않는다', async () => {
+    const res = await mcp.client.callTool({ name: 'ft_budget_status', arguments: { month: PAST } });
+    assert.equal(hasKeyDeep(res.structuredContent, 'memo'), false);
+    assert.ok(!res.content[0].text.includes('비밀'));
+  });
+
+  test('J-6. API 는 spent = spentToDate + recordedAhead 를 지킨다', async () => {
+    for (const month of [PAST, FUTURE]) {
+      const r = await api('GET', `/api/transactions/summary/budget-projection?month=${month}`);
+      assert.equal(r.status, 200, r.text);
+      for (const row of r.body.data) assert.equal(row.spent, row.spentToDate + row.recordedAhead);
+    }
+    const bad = await api('GET', '/api/transactions/summary/budget-projection?month=2026-13');
+    assert.equal(bad.status, 400);
   });
 });
 
