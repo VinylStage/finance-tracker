@@ -308,6 +308,7 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 - `ft_compare_periods`: 이번 주·달·해와 바로 앞 기간 비교
 - `ft_cashflow`: 최근 기간별 수입·지출 흐름
 - `ft_budget_vs_actual`: 원하는 달의 예산 대비 지출
+- `ft_budget_status`: 예산 점검. 카테고리마다 화면과 같은 판정(80% 이상 주의, 100% 초과 초과)과 월말 추정(이미 정해진 할부 회차·반복 거래, 지금 속도의 추세를 나눠서), 남은 날 하루에 쓸 수 있는 돈
 - `ft_top_merchants`: 기간 안에서 많이 쓴 가맹점
 - `ft_installments`: 할부별 남은 회차·월 청구액·수수료, 이번 달 할부 합계
 - `ft_installment_billing_estimate`: 아직 등록하지 않은 할부의 회차별 청구액 미리보기
@@ -339,6 +340,8 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 - 명절·연휴(«추석 즈음»)는 날짜로 바꾸지 않습니다. 날짜나 달로 말해 주세요. 주는 월요일에 시작하고, «이번 달»·«올해»처럼 진행 중인 기간은 오늘까지 셉니다.
 
 Claude Desktop 의 프롬프트 메뉴에서 정해 둔 흐름도 고를 수 있습니다: `monthly_review`(월간 리뷰), `budget_check`(예산 80%·100% 점검), `card_month_plan`(이번 달 카드 사용 계획).
+
+예산 점검은 **알림이 아닙니다.** 물어볼 때 그 시점 기준으로 답합니다. 주마다 받아 보고 싶으면 Claude 의 예약 작업에 «매주 월요일 `budget_check` 실행»처럼 걸어 두면 됩니다. 월말 추정 가운데 «정해진 지출»은 앱에 기록된 할부 회차와 등록된 반복 거래이고, «추세»는 오늘까지 직접 입력·가져온 지출의 하루 평균에 남은 날을 곱한 값이라 실제와 다를 수 있습니다.
 
 - 합계는 AI 가 거래를 직접 더하지 않고 앱이 계산한 값을 씁니다. 지출 합계는 화면과 같은 기준이라 할부·리볼빙 결제와 부채 이자는 빠집니다. 할부 청구액은 따로 봅니다. 그래서 카드 명세서 합계와 다를 수 있습니다.
 - 할부 목록을 조회해도 데이터는 바뀌지 않습니다. 진행중/완료는 오늘 날짜로 계산해서 보여 줄 뿐입니다.
