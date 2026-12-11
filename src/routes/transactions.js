@@ -685,6 +685,63 @@ router.get('/summary/top-merchants', (req, res) => {
   }
 });
 
+// GET /api/transactions/summary/spending?from=&to=&category_id=&merchant=&payment_method_id=&group_by= (#745)
+//
+// 필터를 건 기간 지출 합계. 자연어 질의 툴(ft_spending_query)이 «외식에 이번 달 얼마» 를
+// 서버 합계로 답하려고 쓴다 — 목록을 받아 LLM 이 더하면 자릿수와 기준이 흔들린다.
+// 지출 기준은 다른 집계와 같다(EXPENSE_ROW, 수입 제외). to 는 포함이다.
+const SPENDING_GROUPS = {
+  none: null,
+  category: 'c.name',
+  merchant: "COALESCE(t.merchant, '')",
+  month: "strftime('%Y-%m', t.date)",
+};
+const SPENDING_GROUP_LIMIT = 100;
+
+router.get('/summary/spending', (req, res) => {
+  try {
+    const period = resolvePeriod(req.query);
+    if (period.error) return res.status(400).json({ error: period.error });
+    if (!period.from || !period.to) return res.status(400).json({ error: '조회할 기간을 선택해 주세요.' });
+    const groupBy = req.query.group_by || 'none';
+    if (!Object.prototype.hasOwnProperty.call(SPENDING_GROUPS, groupBy)) {
+      return res.status(400).json({ error: `group_by 는 ${Object.keys(SPENDING_GROUPS).join(', ')} 중 하나여야 합니다.` });
+    }
+    const { where, params } = buildTransactionFilters({
+      category_id: req.query.category_id,
+      payment_method_id: req.query.payment_method_id,
+      from: period.from,
+      to: period.to,
+    });
+    // merchant 는 여러 번 줄 수 있다(하나라도 맞으면 포함). 줄임말 하나가 서비스 이름과
+    // 운영사 법인명 두 가지로 저장되는 경우를 한 합계로 묶으려는 것이다.
+    const terms = [].concat(req.query.merchant || []).map(String).filter(Boolean);
+    const merchantSql = terms.length
+      ? ` AND (${terms.map(() => "t.merchant LIKE ? ESCAPE '\\'").join(' OR ')})`
+      : '';
+    params.push(...terms.map((m) => `%${escapeLike(m)}%`));
+    const base = `
+      FROM transactions t
+      JOIN categories c ON t.category_id = c.id
+      ${where}${merchantSql} AND c.major_type != '수입' AND ${EXPENSE_ROW}
+    `;
+    const sum = db.prepare(`SELECT COALESCE(SUM(t.amount), 0) AS total, COUNT(*) AS count ${base}`).get(...params);
+    const key = SPENDING_GROUPS[groupBy];
+    const groups = key
+      ? db.prepare(`
+          SELECT ${key} AS key, SUM(t.amount) AS total, COUNT(*) AS count
+          ${base}
+          GROUP BY key
+          ORDER BY ${groupBy === 'month' ? 'key' : 'total DESC'}
+          LIMIT ${SPENDING_GROUP_LIMIT}
+        `).all(...params)
+      : [];
+    res.json({ from: period.from, to: period.to, group_by: groupBy, total: sum.total, count: sum.count, groups });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
 // GET /api/transactions/summary/category-breakdown?from=&to= — 임의 기간 카테고리별 지출
 router.get('/summary/category-breakdown', (req, res) => {
   try {
