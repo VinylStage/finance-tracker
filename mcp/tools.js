@@ -49,7 +49,8 @@ const TOOLS = [
         serverUp: Boolean(health && health.ok),
         asOf: health && health.ts,
         // 할부 회차는 미래 날짜 거래로 저장된다. dataYears.to 가 올해보다 크면 그 뒤는 예정분이다.
-        today: health && health.ts ? String(health.ts).slice(0, 10) : null,
+        // asOf 는 UTC 라 한국 시각 0~9시에 날짜가 하루 밀린다. 같은 기기의 로컬 날짜를 쓴다.
+        today: new Date().toLocaleDateString('sv-SE'),
         writeEnabled: ctx.writeEnabled,
         dataYears: { from: list.length ? list[list.length - 1] : null, to: list.length ? list[0] : null },
       };
