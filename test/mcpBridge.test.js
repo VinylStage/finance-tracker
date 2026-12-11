@@ -160,13 +160,15 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 9개가 목록에 있다', async () => {
+  test('C-1. 읽기 툴 16개가 목록에 있다', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
       [
+        'ft_budget_vs_actual', 'ft_cashflow', 'ft_category_breakdown', 'ft_compare_periods',
         'ft_debt_interest_projection', 'ft_debts', 'ft_installment_billing_estimate', 'ft_installments',
-        'ft_list_categories', 'ft_list_payment_methods', 'ft_revolving', 'ft_savings', 'ft_status',
+        'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals', 'ft_revolving', 'ft_savings',
+        'ft_search_transactions', 'ft_status', 'ft_top_merchants',
       ],
     );
   });
@@ -401,3 +403,149 @@ describe('D. 할부·리볼빙·부채·저축 조회 툴(#743)', () => {
     assert.match(r.assumption, /가정/);
   });
 });
+
+describe('E. 거래·집계 조회 툴(#740)', () => {
+  const E_PORT = PORT + 2;
+  const E_BASE = `http://127.0.0.1:${E_PORT}`;
+  const THIS_MONTH = new Date().toLocaleDateString('sv-SE').slice(0, 7);
+  const TODAY = new Date().toLocaleDateString('sv-SE');
+  let server;
+  let mcp;
+  let food;
+  let salary;
+  let pm;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${E_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(name, args = {}) {
+    const res = await mcp.client.callTool({ name, arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: E_PORT });
+    try {
+      pm = (await api('GET', '/api/payment-methods')).body[0].id;
+      const cat = await api('POST', '/api/categories', { major_type: '변동필수', name: '테스트 식비', monthly_budget: 300000 });
+      assert.ok([200, 201].includes(cat.status), cat.text);
+      food = cat.body.id;
+      salary = (await api('GET', '/api/categories')).body.find((c) => c.major_type === '수입').id;
+      const rows = [
+        { date: `${THIS_MONTH}-01`, amount: 12000, merchant: '가게A', category_id: food, memo: '비밀 메모', approval_number: '87654321' },
+        { date: `${THIS_MONTH}-01`, amount: 8000, merchant: '가게A', category_id: food },
+        { date: `${THIS_MONTH}-01`, amount: 30000, merchant: '가게B', category_id: food },
+        { date: `${THIS_MONTH}-01`, amount: 1000000, merchant: '회사', category_id: salary },
+        { date: '2025-03-10', amount: 5000, merchant: '가게C', category_id: food },
+      ];
+      for (const r of rows) {
+        const created = await api('POST', '/api/transactions', { ...r, payment_method_id: pm });
+        assert.equal(created.status, 201, created.text);
+      }
+      mcp = await connect({ config: { baseUrl: E_BASE, writeEnabled: false } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('E-1. 검색: limit 을 넘으면 truncated, 메모·승인번호는 없다', async () => {
+    const res = await call('ft_search_transactions', { merchant: '가게', limit: 2 });
+    const s = res.structuredContent;
+    assert.equal(s.total, 4);
+    assert.equal(s.items.length, 2);
+    assert.equal(s.truncated, true);
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+    assert.equal(hasKeyDeep(s, 'approval_number'), false);
+    assert.doesNotMatch(res.content[0].text, /비밀 메모|87654321/);
+    const last = await call('ft_search_transactions', { merchant: '가게', limit: 2, offset: 2 });
+    assert.equal(last.structuredContent.truncated, false);
+  });
+
+  test('E-2. 검색 limit 은 100 으로 자른다', async () => {
+    let seen;
+    const spy = createClient({
+      baseUrl: E_BASE,
+      fetchImpl: async (url) => { seen = url; return new Response(JSON.stringify({ data: [], total: 0 })); },
+    });
+    const tool = TOOLS.find((t) => t.name === 'ft_search_transactions');
+    await tool.handler(spy, { limit: 500 });
+    assert.match(seen, /limit=100(&|$)/);
+  });
+
+  test('E-3. 월별 합계가 화면 API 와 같다', async () => {
+    const year = Number(THIS_MONTH.slice(0, 4));
+    const res = await call('ft_monthly_totals', { year });
+    const screen = (await api('GET', `/api/transactions/summary/by-month?year=${year}`)).body.data;
+    const m = res.structuredContent.months.find((x) => x.month === THIS_MONTH);
+    const sm = screen.find((x) => x.month === THIS_MONTH);
+    assert.equal(m.expense.value, sm.expense);
+    assert.equal(m.income.value, sm.income);
+    assert.equal(m.expense.value, 50000);
+    assert.equal(m.income.value, 1000000);
+    assert.match(res.structuredContent.basis, /할부/);
+  });
+
+  test('E-4. 카테고리별 지출: 합계와 비중', async () => {
+    const res = await call('ft_category_breakdown', { from: `${THIS_MONTH}-01`, to: TODAY });
+    const s = res.structuredContent;
+    assert.equal(s.total.value, 50000);
+    const f = s.categories.find((c) => c.category === '테스트 식비');
+    assert.equal(f.total.value, 50000);
+    assert.equal(f.share, 1);
+  });
+
+  test('E-5. 이번 달 예산 대비는 대시보드 budgets 와 같고, 지난달도 조회된다', async () => {
+    const res = await call('ft_budget_vs_actual', {});
+    const dash = (await api('GET', '/api/transactions/summary/dashboard')).body.budgets;
+    const t = res.structuredContent.categories.find((c) => c.category === '테스트 식비');
+    const d = dash.find((b) => b.name === '테스트 식비');
+    assert.equal(res.structuredContent.month, THIS_MONTH);
+    assert.equal(t.spent.value, d.spent);
+    assert.equal(t.budget.value, 300000);
+    assert.equal(t.ratio, round2(50000 / 300000));
+    const past = await call('ft_budget_vs_actual', { month: '2025-03' });
+    assert.equal(past.structuredContent.categories.find((c) => c.category === '테스트 식비').spent.value, 5000);
+  });
+
+  test('E-6. 상위 가맹점: 이번 달은 대시보드와 같고 건수를 낸다', async () => {
+    const res = await call('ft_top_merchants', { from: `${THIS_MONTH}-01`, to: TODAY, limit: 5 });
+    const dash = (await api('GET', '/api/transactions/summary/dashboard')).body.topMerchants;
+    const tool = res.structuredContent.merchants;
+    assert.deepEqual(tool.map((m) => [m.merchant, m.total.value]), dash.map((m) => [m.merchant, m.total]));
+    assert.equal(tool.find((m) => m.merchant === '가게A').count, 2);
+  });
+
+  test('E-7. 기간 비교와 현금흐름', async () => {
+    const cmp = await call('ft_compare_periods', { period: 'monthly' });
+    assert.equal(cmp.structuredContent.expense.current.value, 50000);
+    assert.equal(typeof cmp.structuredContent.expense.diff.value, 'number');
+    const cf = await call('ft_cashflow', { granularity: 'monthly' });
+    const p = cf.structuredContent.periods.find((x) => x.period === THIS_MONTH);
+    assert.equal(p.expense.value, 50000);
+    assert.equal(typeof p.cumulativeNet.value, 'number');
+  });
+
+  test('E-8. 새 API 는 잘못된 기간을 400 으로 거부한다', async () => {
+    assert.equal((await api('GET', '/api/transactions/summary/budget-status?month=2026-13')).status, 400);
+    assert.equal((await api('GET', '/api/transactions/summary/top-merchants')).status, 400);
+    assert.equal((await api('GET', '/api/transactions/summary/top-merchants?from=2026-02-01&to=2026-01-01')).status, 400);
+  });
+});
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}

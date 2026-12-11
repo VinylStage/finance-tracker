@@ -116,6 +116,69 @@ const YMD = { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' };
 const YM = { type: 'string', pattern: '^\\d{4}-\\d{2}$' };
 const ID = { type: 'integer', minimum: 1 };
 
+// 집계 기준(#740). 카드 명세서 합계와 다른 이유를 LLM 이 설명할 수 있게 응답에 싣는다.
+const EXPENSE_BASIS = '지출 = 수입이 아닌 카테고리의 거래 합. 결제방식이 할부·리볼빙인 거래와 부채 이자 파생 거래는 뺀다. '
+  + '할부 회차 청구액은 ft_installments 의 thisMonthTotal 로 따로 본다. 그래서 카드 명세서 합계와 다를 수 있다. '
+  + '수입 = 대분류가 수입인 카테고리의 거래 합.';
+const BUDGET_BASIS = '사용액 = 그 달 그 카테고리 거래 전부의 합(할부 회차·부채 이자 파생 거래 포함). 대시보드 예산 막대와 같은 기준이다.';
+const SEARCH_LIMIT_MAX = 100;
+
+function generatedAt() {
+  return new Date().toISOString();
+}
+
+function query(params) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined || v === null || v === '') continue;
+    p.set(k, Array.isArray(v) ? v.join(',') : String(v));
+  }
+  const q = p.toString();
+  return q ? `?${q}` : '';
+}
+
+// 검색 필터 입력(카멜) → API 쿼리(스네이크).
+function filterQuery(args = {}) {
+  return {
+    from: args.from,
+    to: args.to,
+    category_id: args.categoryIds,
+    merchant: args.merchant,
+    memo: args.memo,
+    min_amount: args.minAmount,
+    max_amount: args.maxAmount,
+    payment_method_id: args.paymentMethodId,
+  };
+}
+
+// 메모(memo)는 내보내지 않는다. 사람이 자유롭게 적는 칸이라 무엇이 들어 있는지 모른다.
+function projectTransaction(t) {
+  return {
+    id: t.id,
+    date: t.date,
+    amount: won(t.amount),
+    merchant: t.merchant,
+    category: t.category_name || null,
+    majorType: t.major_type || null,
+    paymentMethod: t.payment_method_name || null,
+    paymentStyle: t.payment_style,
+    origin: t.origin || 'manual',
+  };
+}
+
+function round2(n) {
+  return Math.round(n * 100) / 100;
+}
+
+const FILTER_PROPS = {
+  categoryIds: { type: 'array', items: ID, description: 'ft_list_categories 의 id 목록' },
+  merchant: { type: 'string', description: '가맹점 이름 일부' },
+  memo: { type: 'string', description: '메모 일부' },
+  minAmount: { type: 'integer' },
+  maxAmount: { type: 'integer' },
+  paymentMethodId: ID,
+};
+
 const TOOLS = [
   {
     name: 'ft_status',
@@ -332,6 +395,197 @@ const TOOLS = [
     async handler(client) {
       const res = await client.get('/api/savings');
       return { savings: ((res && res.data) || []).map(projectSavings) };
+    },
+  },
+  {
+    name: 'ft_search_transactions',
+    title: '거래 검색',
+    description: `거래를 기간·카테고리·가맹점·금액·결제수단으로 찾는다. 최신순, 한 번에 최대 ${SEARCH_LIMIT_MAX}건. truncated 가 true 면 더 있다(offset 으로 다음 쪽). 합계가 필요하면 집계 툴을 쓴다 — 목록을 직접 더하지 않는다.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { ...YMD, description: '시작일(포함)' },
+        to: { ...YMD, description: '종료일(포함)' },
+        ...FILTER_PROPS,
+        limit: { type: 'integer', minimum: 1, maximum: SEARCH_LIMIT_MAX },
+        offset: { type: 'integer', minimum: 0 },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const limit = Math.min(Math.max(Number(args.limit) || 50, 1), SEARCH_LIMIT_MAX);
+      const offset = Math.max(Number(args.offset) || 0, 0);
+      const res = await client.get(`/api/transactions${query({ ...filterQuery(args), limit, offset })}`);
+      const items = ((res && res.data) || []).map(projectTransaction);
+      const total = (res && res.total) || 0;
+      return {
+        period: { from: args.from || null, to: args.to || null },
+        generatedAt: generatedAt(),
+        total,
+        offset,
+        truncated: offset + items.length < total,
+        items,
+      };
+    },
+  },
+  {
+    name: 'ft_monthly_totals',
+    title: '월별 수입·지출',
+    description: '한 해의 월별 수입·지출·건수를 서버가 합산해 돌려준다. 검색과 같은 필터를 걸 수 있다.',
+    inputSchema: {
+      type: 'object',
+      properties: { year: { type: 'integer', minimum: 2000, maximum: 2100 }, ...FILTER_PROPS },
+      required: ['year'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/transactions/summary/by-month${query({ ...filterQuery(args), year: args.year })}`);
+      return {
+        period: { from: `${args.year}-01-01`, to: `${args.year}-12-31` },
+        generatedAt: generatedAt(),
+        basis: EXPENSE_BASIS,
+        months: ((res && res.data) || []).map((r) => ({
+          month: r.month, income: won(r.income), expense: won(r.expense), count: r.count,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ft_category_breakdown',
+    title: '카테고리별 지출',
+    description: '기간 안의 카테고리별 지출 합계와 비중을 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: { from: { ...YMD, description: '시작일(포함)' }, to: { ...YMD, description: '종료일(포함)' } },
+      required: ['from', 'to'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/transactions/summary/category-breakdown${query({ from: args.from, to: args.to })}`);
+      const rows = (res && res.data) || [];
+      const sum = rows.reduce((a, r) => a + r.total, 0);
+      return {
+        period: { from: args.from, to: args.to },
+        generatedAt: generatedAt(),
+        basis: EXPENSE_BASIS,
+        total: won(sum),
+        categories: rows.map((r) => ({
+          category: r.category, total: won(r.total), share: sum ? round2(r.total / sum) : 0,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ft_compare_periods',
+    title: '기간 비교',
+    description: '이번 기간과 직전 기간(일·주·월·연)의 수입·지출·순수입과 차이를 돌려준다. date 를 주면 그 날이 든 기간이 기준이다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        period: { type: 'string', enum: ['daily', 'weekly', 'monthly', 'yearly'] },
+        date: { ...YMD, description: '기준일. 없으면 오늘' },
+      },
+      required: ['period'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/transactions/period-comparison${query({ period: args.period, date: args.date })}`);
+      const s = (res && res.summary) || {};
+      return {
+        period: args.period,
+        anchorDate: res && res.anchorDate,
+        current: res && res.currentLabel,
+        previous: res && res.previousLabel,
+        generatedAt: generatedAt(),
+        basis: EXPENSE_BASIS,
+        income: { current: won(s.currentIncome), previous: won(s.previousIncome), diff: won(s.incomeDiff), diffPercent: s.incomeDiffPercent ?? null },
+        expense: { current: won(s.currentExpense), previous: won(s.previousExpense), diff: won(s.expenseDiff), diffPercent: s.expenseDiffPercent ?? null },
+        net: { current: won(s.currentNet), previous: won(s.previousNet), diff: won(s.netDiff), diffPercent: s.netDiffPercent ?? null },
+      };
+    },
+  },
+  {
+    name: 'ft_cashflow',
+    title: '현금흐름',
+    description: '최근 기간별(일 30·주 12·월 12·연 5) 수입·지출과 그 구간 안의 누적 순수입을 돌려준다. 누적값은 계좌 잔액이 아니다.',
+    inputSchema: {
+      type: 'object',
+      properties: { granularity: { type: 'string', enum: ['daily', 'weekly', 'monthly', 'yearly'] } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/cashflow${query({ granularity: args.granularity })}`);
+      return {
+        granularity: (res && res.granularity) || args.granularity || 'monthly',
+        generatedAt: generatedAt(),
+        basis: `${EXPENSE_BASIS} cumulativeNet 은 조회 구간 첫 기간부터 더한 순수입이다.`,
+        periods: ((res && res.data) || []).map((r) => ({
+          period: r.period, income: won(r.income), expense: won(r.expense), cumulativeNet: won(r.balance),
+        })),
+      };
+    },
+  },
+  {
+    name: 'ft_budget_vs_actual',
+    title: '예산 대비 지출',
+    description: '한 달 동안 예산이 있는 카테고리별 예산·사용액·비율을 돌려준다. month 가 없으면 이번 달.',
+    inputSchema: {
+      type: 'object',
+      properties: { month: { ...YM, description: 'YYYY-MM' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/transactions/summary/budget-status${query({ month: args.month })}`);
+      return {
+        month: res && res.month,
+        generatedAt: generatedAt(),
+        basis: BUDGET_BASIS,
+        categories: ((res && res.data) || []).map((r) => ({
+          category: r.name,
+          majorType: r.major_type,
+          budget: won(r.monthly_budget),
+          spent: won(r.spent),
+          ratio: r.monthly_budget ? round2(r.spent / r.monthly_budget) : null,
+        })),
+      };
+    },
+  },
+  {
+    name: 'ft_top_merchants',
+    title: '많이 쓴 가맹점',
+    description: '기간 안에서 지출이 큰 가맹점을 합계·건수와 함께 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { ...YMD, description: '시작일(포함)' },
+        to: { ...YMD, description: '종료일(포함)' },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+      required: ['from', 'to'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.get(`/api/transactions/summary/top-merchants${query({ from: args.from, to: args.to, limit: args.limit })}`);
+      return {
+        period: { from: args.from, to: args.to },
+        generatedAt: generatedAt(),
+        basis: EXPENSE_BASIS,
+        merchants: ((res && res.data) || []).map((r) => ({ merchant: r.merchant, total: won(r.total), count: r.count })),
+      };
     },
   },
 ];
