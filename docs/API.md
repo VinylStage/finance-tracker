@@ -1427,7 +1427,7 @@
   - `from`: 시작 날짜 (YYYY-MM-DD)
   - `to`: 종료 날짜 (YYYY-MM-DD, 포함)
   - `category_id`: 카테고리 id (쉼표로 여러 개)
-  - `merchant`: 가맹점 이름 일부
+  - `merchant`: 가맹점 이름 일부. 여러 번 주면 하나라도 맞는 결제를 센다
   - `payment_method_id`: 결제수단 id
   - `group_by`: `none`(기본) · `category` · `merchant` · `month`
 - **응답 스키마**: 지출만 센다(수입 제외, 할부·리볼빙·부채이자 파생 거래 제외). `groups` 는 최대 100개, `month` 는 달 오름차순, 나머지는 합계 내림차순

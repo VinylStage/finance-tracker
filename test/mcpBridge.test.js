@@ -840,6 +840,11 @@ describe('G. 자연어 해석·질의 툴과 프롬프트(#745)', () => {
     assert.equal(s.count, 2);
     const byMerchant = await call('ft_spending_query', { merchantText: '스벅', groupBy: 'merchant' });
     assert.equal(byMerchant.total.value, 20000);
+    assert.deepEqual(byMerchant.interpreted.merchant.terms, ['스타벅스']);
+    // 합계만 물어도 실제로 합산된 가맹점 이름을 싣는다.
+    const plain = await call('ft_spending_query', { merchantText: '스벅' });
+    assert.deepEqual(plain.interpreted.merchant.matchedMerchants.sort(), ['스타벅스 테스트2점', '스타벅스 테스트점']);
+    assert.equal(plain.interpreted.merchant.matchedMerchantCount, 2);
     assert.deepEqual(byMerchant.groups.map((g) => [g.key, g.total.value]),
       [['스타벅스 테스트점', 12000], ['스타벅스 테스트2점', 8000]]);
   });
@@ -874,6 +879,9 @@ describe('G. 자연어 해석·질의 툴과 프롬프트(#745)', () => {
     const ok = await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&group_by=category`);
     assert.equal(ok.status, 200, ok.text);
     assert.equal(ok.body.total, 50000);
+    // merchant 를 여러 번 주면 하나라도 맞는 결제를 센다.
+    const multi = await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&merchant=${encodeURIComponent('테스트2점')}&merchant=${encodeURIComponent('테스트마트')}`);
+    assert.equal(multi.body.total, 38000);
   });
 });
 

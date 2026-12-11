@@ -29,16 +29,23 @@ const CATEGORY_ALIASES = [
   ['급여', '월급', '수입', '월급여'],
 ];
 
+// 줄임말 → 저장될 수 있는 이름들. 카드 명세서에는 서비스 이름 대신 운영사 법인명이
+// 찍히는 일이 많아 둘 다 둔다.
 const MERCHANT_ALIASES = {
-  스벅: '스타벅스',
-  맥날: '맥도날드',
-  버킹: '버거킹',
-  롯리: '롯데리아',
-  다쏘: '다이소',
-  배민: '배달의민족',
-  넷플: '넷플릭스',
-  유튭: '유튜브',
+  스벅: ['스타벅스'],
+  맥날: ['맥도날드'],
+  버킹: ['버거킹'],
+  롯리: ['롯데리아'],
+  다쏘: ['다이소'],
+  배민: ['배달의민족', '우아한형제들'],
+  넷플: ['넷플릭스', 'netflix'],
+  유튭: ['유튜브', 'youtube', 'google'],
 };
+
+// 지출을 묻는 말에 저축·수입 분류가 이름 일부로 걸려 1순위가 되지 않게 낮춘다.
+// 이름이 정확히 같으면 낮추지 않는다(«적금 얼마 넣었어» 는 그대로 맞아야 한다).
+const NON_SPENDING = new Set(['수입', '저축']);
+const NON_SPENDING_PENALTY = 0.15;
 
 const AMBIGUOUS_GAP = 0.1;
 const CONFIDENT = 0.7;
@@ -86,7 +93,10 @@ function ambiguity(list) {
 function scoreCategories(text, categories, merchantHits = []) {
   const t = stem(text);
   const out = new Map();
-  const put = (c, score, reason) => {
+  const put = (c, rawScore, rawReason) => {
+    const lower = rawScore < 1 && NON_SPENDING.has(c.major_type);
+    const score = lower ? rawScore - NON_SPENDING_PENALTY : rawScore;
+    const reason = lower ? `${rawReason} · ${c.major_type} 분류라 낮춤` : rawReason;
     const prev = out.get(c.id);
     if (!prev || prev.score < score) {
       out.set(c.id, { id: c.id, name: c.name, majorType: c.major_type, score, reason });
@@ -126,34 +136,38 @@ function isSubsequence(short, long) {
 /**
  * @param {string} text
  * @param {string[]} merchants 저장된 가맹점 이름(최근 순)
- * @returns {{term: string|null, candidates: Array<{merchant, score, reason}>, ambiguous: boolean}}
- *   term 은 합계 필터에 쓸 말이다(가맹점 이름 일부 일치).
+ * @returns {{term: string|null, terms: string[], candidates: Array<{merchant, score, reason}>, ambiguous: boolean}}
+ *   terms 는 합계 필터에 쓸 말들이다(가맹점 이름 일부 일치, 하나라도 맞으면 포함). term 은 그 첫째.
  */
 function scoreMerchants(text, merchants, limit = 10) {
   const t = norm(text);
-  if (!t) return { term: null, candidates: [], ambiguous: true };
-  const alias = MERCHANT_ALIASES[t] ? norm(MERCHANT_ALIASES[t]) : null;
+  if (!t) return { term: null, terms: [], candidates: [], ambiguous: true };
+  const aliases = (MERCHANT_ALIASES[t] || []).map((a) => ({ raw: a, n: norm(a) }));
   const scored = [];
+  const aliasHit = new Set();
   for (const m of merchants) {
     const n = norm(m);
     if (!n) continue;
+    const a = aliases.find((x) => n.includes(x.n));
+    if (a) aliasHit.add(a.raw);
     if (n === t) scored.push({ merchant: m, score: 1, reason: '이름 일치' });
     else if (n.includes(t)) scored.push({ merchant: m, score: 0.85, reason: '이름에 포함' });
-    else if (alias && n.includes(alias)) scored.push({ merchant: m, score: 0.8, reason: `줄임말(${MERCHANT_ALIASES[t]})` });
+    else if (a) scored.push({ merchant: m, score: 0.8, reason: `줄임말(${a.raw})` });
     else if (t.length >= 2 && isSubsequence(t, n)) scored.push({ merchant: m, score: 0.5, reason: '글자 순서 일치' });
   }
-  scored.sort((a, b) => b.score - a.score);
+  scored.sort((x, y) => y.score - x.score);
   const candidates = scored.slice(0, limit);
-  // 합계 필터 말: 원문이 이름에 들어가면 원문, 줄임말이면 정식 이름. 글자 순서만 맞으면 고르지 않는다.
+  // 합계 필터 말: 원문이 이름에 들어가면 원문, 줄임말이면 실제로 맞은 이름들.
+  // 글자 순서만 맞으면 고르지 않는다.
   const raw = String(text).trim();
-  let term = null;
-  if (scored.some((c) => c.merchant.includes(raw))) term = raw;
-  else if (scored.some((c) => c.score === 0.8)) term = MERCHANT_ALIASES[t];
-  else {
+  const terms = [];
+  if (scored.some((c) => c.merchant.includes(raw))) terms.push(raw);
+  for (const a of aliases) if (aliasHit.has(a.raw)) terms.push(a.raw);
+  if (!terms.length) {
     const strong = scored.filter((c) => c.score >= 0.85);
-    if (strong.length === 1) term = strong[0].merchant;
+    if (strong.length === 1) terms.push(strong[0].merchant);
   }
-  return { term, candidates, ambiguous: term === null };
+  return { term: terms[0] || null, terms, candidates, ambiguous: terms.length === 0 };
 }
 
 module.exports = { scoreCategories, scoreMerchants, CATEGORY_ALIASES, MERCHANT_ALIASES, stem, norm };

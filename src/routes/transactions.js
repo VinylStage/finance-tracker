@@ -709,15 +709,21 @@ router.get('/summary/spending', (req, res) => {
     }
     const { where, params } = buildTransactionFilters({
       category_id: req.query.category_id,
-      merchant: req.query.merchant,
       payment_method_id: req.query.payment_method_id,
       from: period.from,
       to: period.to,
     });
+    // merchant 는 여러 번 줄 수 있다(하나라도 맞으면 포함). 줄임말 하나가 서비스 이름과
+    // 운영사 법인명 두 가지로 저장되는 경우를 한 합계로 묶으려는 것이다.
+    const terms = [].concat(req.query.merchant || []).map(String).filter(Boolean);
+    const merchantSql = terms.length
+      ? ` AND (${terms.map(() => "t.merchant LIKE ? ESCAPE '\\'").join(' OR ')})`
+      : '';
+    params.push(...terms.map((m) => `%${escapeLike(m)}%`));
     const base = `
       FROM transactions t
       JOIN categories c ON t.category_id = c.id
-      ${where} AND c.major_type != '수입' AND ${EXPENSE_ROW}
+      ${where}${merchantSql} AND c.major_type != '수입' AND ${EXPENSE_ROW}
     `;
     const sum = db.prepare(`SELECT COALESCE(SUM(t.amount), 0) AS total, COUNT(*) AS count ${base}`).get(...params);
     const key = SPENDING_GROUPS[groupBy];

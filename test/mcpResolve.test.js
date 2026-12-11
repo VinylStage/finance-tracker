@@ -51,6 +51,17 @@ describe('A. 카테고리', () => {
     assert.match(r.candidates[0].reason, /가맹점 '테스트가게' 거래 3건/);
     assert.equal(r.ambiguous, true);
   });
+
+  test('A-7. 저축·수입 분류는 이름 일부로 걸려도 지출 분류보다 뒤로 간다', () => {
+    const cats = [...CATS, { id: 5, name: '쇼핑적금', major_type: '저축' }, { id: 6, name: '쇼핑', major_type: '선택지출' }];
+    const r = scoreCategories('쇼핑', cats);
+    assert.equal(r.candidates[0].id, 6);
+    const saving = r.candidates.find((c) => c.id === 5);
+    assert.ok(saving.score < 0.85);
+    assert.match(saving.reason, /저축 분류라 낮춤/);
+    // 이름이 정확히 같으면 낮추지 않는다.
+    assert.equal(scoreCategories('쇼핑적금', cats).candidates[0].score, 1);
+  });
 });
 
 describe('B. 가맹점', () => {
@@ -67,6 +78,12 @@ describe('B. 가맹점', () => {
     const r = scoreMerchants('스벅', M);
     assert.equal(r.term, '스타벅스');
     assert.equal(r.candidates[0].merchant, '스타벅스 테스트점');
+  });
+
+  test('B-2b. 줄임말이 서비스 이름과 법인명 둘로 저장돼 있으면 둘 다 필터 말이다', () => {
+    const r = scoreMerchants('배민', ['배달의민족 테스트', '(주)우아한형제들', '테스트마트']);
+    assert.deepEqual(r.terms, ['배달의민족', '우아한형제들']);
+    assert.equal(r.candidates.length, 2);
   });
 
   test('B-3. 글자 순서만 맞으면 후보만 주고 고르지 않는다', () => {

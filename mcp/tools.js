@@ -264,6 +264,7 @@ function localToday() {
 }
 
 const MERCHANT_POOL = 5000;
+const MATCHED_MERCHANTS_MAX = 20;
 
 async function resolveCategory(client, text) {
   const cats = ((await client.get('/api/categories')) || []);
@@ -290,7 +291,7 @@ async function resolveCategory(client, text) {
 async function resolveMerchant(client, text) {
   const res = await client.get(`/api/transactions/suggest/merchants?limit=${MERCHANT_POOL}`);
   const r = scoreMerchants(text, (res && res.data) || []);
-  return { text, term: r.term, ambiguous: r.ambiguous, candidates: r.candidates };
+  return { text, term: r.term, terms: r.terms, ambiguous: r.ambiguous, candidates: r.candidates };
 }
 
 const TOOLS = [
@@ -1093,27 +1094,39 @@ const TOOLS = [
       }
 
       // 가맹점
-      let merchantTerm = null;
+      let merchantTerms = null;
       if (args.merchantText) {
         const r = await resolveMerchant(client, args.merchantText);
-        interpreted.merchant = { text: args.merchantText, term: r.term, ambiguous: r.ambiguous, candidates: r.candidates.slice(0, 5) };
-        if (r.term) merchantTerm = r.term;
+        interpreted.merchant = { text: args.merchantText, terms: r.terms, ambiguous: r.ambiguous, candidates: r.candidates.slice(0, 5) };
+        if (r.terms.length) merchantTerms = r.terms;
         else notes.push(`'${args.merchantText}' 에 맞는 가맹점을 하나로 정하지 못했다.`);
       }
 
       const answered = interpreted.period.resolved
         && (!args.categoryText || categoryIds !== null)
-        && (!args.merchantText || merchantTerm !== null);
+        && (!args.merchantText || merchantTerms !== null);
       const out = { interpreted, answered, generatedAt: generatedAt(), basis: EXPENSE_BASIS };
       if (!answered) return { ...out, total: null, count: null, groups: [], alternatives, notes };
 
-      const res = await client.get(`/api/transactions/summary/spending${query({
-        from: interpreted.period.from,
-        to: interpreted.period.to,
-        category_id: categoryIds,
-        merchant: merchantTerm,
-        group_by: args.groupBy,
-      })}`);
+      const spending = (groupBy) => {
+        const q = query({
+          from: interpreted.period.from,
+          to: interpreted.period.to,
+          category_id: categoryIds,
+          group_by: groupBy,
+        });
+        const m = (merchantTerms || []).map((t) => `merchant=${encodeURIComponent(t)}`).join('&');
+        return client.get(`/api/transactions/summary/spending${q}${m ? `${q ? '&' : '?'}${m}` : ''}`);
+      };
+      const res = await spending(args.groupBy);
+      if (merchantTerms) {
+        // 합계만 보면 무엇이 섞였는지 모른다. 실제로 합산된 가맹점 이름을 늘 싣는다.
+        const byMerchant = args.groupBy === 'merchant' ? res : await spending('merchant');
+        const names = ((byMerchant && byMerchant.groups) || []).map((g) => g.key);
+        interpreted.merchant.matchedMerchants = names.slice(0, MATCHED_MERCHANTS_MAX);
+        interpreted.merchant.matchedMerchantCount = names.length;
+        notes.push(`가맹점 이름에 ${merchantTerms.map((t) => `'${t}'`).join(' 또는 ')} 이 든 결제만 셌다. 다른 이름(운영사 법인명 등)으로 저장된 결제는 빠졌을 수 있다.`);
+      }
       return {
         ...out,
         total: won(res && res.total),
