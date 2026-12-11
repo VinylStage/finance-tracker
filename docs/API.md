@@ -2081,3 +2081,26 @@
 - **Body**: `{ as_of_date: 'YYYY-MM-DD', amount: 정수(원), memo? }`
 - **동작**: 보유현금 스냅샷을 추가한다(현재시점 리셋). 과거 거래는 지우지 않는다 — 투영의 출발점만 옮긴다
 - **응답**: 201 `{id, as_of_date, amount}` · 400 형식 오류
+
+## merchantCategories.js
+
+미분류 거래를 가맹점 단위로 분류하기(#746). 프리뷰 → 확인 → 실행(ADR 0008). 분류를 고르는 것은
+호출하는 쪽(MCP 로 붙은 AI 또는 사람)이고, 이 라우트는 무엇이 바뀌는지 보여 주고 확인된 그대로만 쓴다.
+미분류 = 대분류가 `미분류` 인 카테고리. 파생 거래(`origin != 'manual'`)는 대상이 아니다.
+
+### GET /api/merchant-categories/uncategorized
+- **Query**: `from`·`to`(YYYY-MM-DD, 포함) · `limit`(1~200, 기본 50)
+- **응답**: `{ merchantCount, transactionCount, total, truncated, withoutMerchant:{count,total}, merchants:[{merchant,count,total,firstDate,lastDate,sampleDates[],mapping:{categoryId,category,source,kakaoCategoryGroup}|null}] }`. 금액 합이 큰 순서. 메모는 싣지 않는다
+- **오류**: 400 날짜 형식
+
+### POST /api/merchant-categories/preview
+- **Body**: `{ assignments: [{ merchant, categoryId, applyTo?: 'uncategorized'|'all_past', remember?: boolean }] }` (200개까지, 가맹점 중복 불가)
+- **동작**: **DB 를 바꾸지 않는다.** `uncategorized` 는 그 가맹점의 미분류 거래만, `all_past` 는 다른 분류로 된 과거 거래까지 대상이다. `merchant_category_map` 에 `source='manual'` 매핑이 있는 가맹점은 `conflicts` 로 빼고 손대지 않는다
+- **응답**: `{ count, amount, affected:[{merchant,categoryId,category,applyTo,count,total,from:[{categoryId,category,count,total}],remember,rememberAction:'insert'|'update'|'none',previousMapping}], conflicts:[{merchant,reason:'manual_mapping',message,mappedCategoryId,mappedCategory,proposedCategoryId}], preview_token, undoable:true }`
+- **오류**: 400 지시 오류(빈 목록, 없는·삭제된·미분류 카테고리, 중복 가맹점, applyTo 값)
+
+### POST /api/merchant-categories/apply
+- **Body**: 프리뷰와 같은 `assignments` + `preview_token`
+- **동작**: 프리뷰를 다시 계산해 지문이 같을 때만 쓴다. 한 트랜잭션·한 요청이라 감사 로그의 `action_id` 하나로 묶이고 실행취소 한 번에 전부 돌아간다. `remember` 는 `merchant_category_map` 에 `source='llm_confirmed'` 로 적는다(manual 은 덮지 않는다)
+- **응답**: `{ ok:true, updated, remembered, skipped:[{merchant,reason}], action_id|null }` (바꾼 것이 없으면 `action_id` 는 null)
+- **오류**: 428 `{preview_required:true}` 토큰 없음 · 409 `{preview_stale:true}` 프리뷰 뒤 대상·매핑이 바뀜 · 400 지시 오류
