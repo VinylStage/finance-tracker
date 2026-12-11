@@ -26,8 +26,20 @@ function newActionId() {
 // 되돌리는 단위가 이것이다(#297).
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+// MCP 브리지(ADR 0011)는 모든 요청에 `X-FT-Actor: mcp` 를 붙인다. 이 헤더는
+// 루프백에서 온 요청일 때만 믿는다 — LAN 바인딩(HOST=0.0.0.0)에서 다른 기기가
+// 헤더 하나로 actor 를 바꾸지 못하게 한다. 그 밖의 값은 무시하고 user 로 둔다.
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
+function requestActor(req) {
+  const header = req.headers && req.headers['x-ft-actor'];
+  if (header !== 'mcp') return 'user';
+  const addr = req.socket && req.socket.remoteAddress;
+  return LOOPBACK.has(addr) ? 'mcp' : 'user';
+}
+
 function auditContext(req, res, next) {
-  current = { actor: 'user', actionId: newActionId(), label: null };
+  current = { actor: requestActor(req), actionId: newActionId(), label: null };
   // 조회 요청은 대부분 쓰기가 없다. 매번 갱신하면 GET 마다 쓰기가 한 번 는다.
   // 부작용 있는 GET(#205)은 runAs 로 감싸므로 거기서 동기화된다.
   if (MUTATING.has(req.method)) syncAuditContext();
@@ -100,6 +112,6 @@ function resetAuditContext() {
 }
 
 module.exports = {
-  auditContext, getAuditContext, runAs, setAuditLabel, resetAuditContext,
+  auditContext, requestActor, getAuditContext, runAs, setAuditLabel, resetAuditContext,
   bindAuditDb, syncAuditContext,
 };
