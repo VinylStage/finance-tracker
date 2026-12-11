@@ -51,7 +51,8 @@ test('POST /api/recurring-rules - 허용되지 않은 payment_style은 400', asy
 });
 
 test('생성한 규칙은 GET /due?month=에 나타나고, confirm하면 거래가 생기고 사라짐', async () => {
-  const id = await createRule();
+  // 시작일을 안 주면 오늘이라 그 전 달에는 유효하지 않다(#837). 조회하는 달보다 앞에서 시작한다.
+  const id = await createRule({ starts_on: '2026-01-01' });
 
   const dueBefore = await (await fetch(`${BASE}/api/recurring-rules/due?month=2026-03`)).json();
   assert.ok(dueBefore.data.some(r => r.id === id));
@@ -188,4 +189,21 @@ test('F-3. 정수여야 하는 필드에 문자열이 오면 400 이다', async 
     });
     assert.strictEqual(r.status, 400, `${c.name} 이 문자열인데 통과했다`);
   }
+});
+
+test('GET /due 는 그 달에 유효한 규칙만 낸다: 끝난 규칙·아직 시작 안 한 규칙은 빠진다 (#837)', async () => {
+  const ended = await createRule({ merchant: '테스트끝난규칙', starts_on: '2026-01-01', ends_on: '2026-06-30' });
+  const later = await createRule({ merchant: '테스트나중규칙', starts_on: '2026-09-01' });
+  const lastDay = await createRule({ merchant: '테스트말일종료', starts_on: '2026-01-01', ends_on: '2026-07-01' });
+  const ids = async (month) => (await (await fetch(`${BASE}/api/recurring-rules/due?month=${month}`)).json()).data.map((r) => r.id);
+
+  const jun = await ids('2026-06');
+  assert.ok(jun.includes(ended));
+  assert.ok(!jun.includes(later));
+  const jul = await ids('2026-07');
+  assert.ok(!jul.includes(ended), '끝난 다음 달에는 없다');
+  assert.ok(jul.includes(lastDay), '그 달 1일에 끝나도 그 달에는 있다');
+  assert.ok(!jul.includes(later));
+  const sep = await ids('2026-09');
+  assert.ok(sep.includes(later), '시작한 달부터 있다');
 });
