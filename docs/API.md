@@ -1349,7 +1349,8 @@
     "topMerchants": [
       {
         "merchant": string,
-        "total": number
+        "total": number,
+        "count": number
       }
     ]
   }
@@ -1376,6 +1377,52 @@
   ```
 - **에러 케이스**:
   - 400: `from`, `to` 파라미터 없음
+  - 500: DB 오류
+
+### GET /summary/budget-status
+- **Method**: GET
+- **Path**: `/api/transactions/summary/budget-status`
+- **요청 파라미터**:
+  - `month`: 조회할 달 (YYYY-MM, 선택. 없으면 이번 달)
+- **응답 스키마**: 대시보드 `budgets` 와 같은 계산이다(예산이 있는 활성 카테고리, 그 달 그 카테고리 거래 합)
+  ```json
+  {
+    "month": "YYYY-MM",
+    "data": [
+      {
+        "name": string,
+        "major_type": string,
+        "monthly_budget": number,
+        "spent": number
+      }
+    ]
+  }
+  ```
+- **에러 케이스**:
+  - 400: `month` 형식 오류
+  - 500: DB 오류
+
+### GET /summary/top-merchants
+- **Method**: GET
+- **Path**: `/api/transactions/summary/top-merchants`
+- **요청 파라미터**:
+  - `from`: 시작 날짜 (YYYY-MM-DD)
+  - `to`: 종료 날짜 (YYYY-MM-DD, 포함)
+  - `limit`: 개수 (기본 10, 최대 50)
+- **응답 스키마**: 대시보드 `topMerchants` 와 같은 계산이다(할부·리볼빙·부채이자 파생 거래 제외)
+  ```json
+  {
+    "data": [
+      {
+        "merchant": string,
+        "total": number,
+        "count": number
+      }
+    ]
+  }
+  ```
+- **에러 케이스**:
+  - 400: `from`, `to` 없음 또는 형식 오류
   - 500: DB 오류
 
 ### GET /suggest/category
