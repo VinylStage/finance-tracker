@@ -200,6 +200,15 @@ describe('D. 되돌리기 버튼', () => {
     expect(screen.queryByRole('button', { name: '이 작업 되돌리기' })).toBe(null);
   });
 
+  it('D-2b. AI(MCP) 작업에는 버튼이 있다(ADR 0011)', async () => {
+    // AI 가 잘못 쓴 것을 화면에서 되돌릴 수 있어야 한다.
+    mockApiGet({ rows: [row({ actor: 'mcp' })] });
+    render(<AuditLog />);
+    fireEvent.click(await screen.findByRole('button', { name: /거래 수정/ }));
+
+    expect(await screen.findByRole('button', { name: '이 작업 되돌리기' })).toBeTruthy();
+  });
+
   it('D-3. 이미 되돌린 작업에는 버튼을 내지 않는다', async () => {
     mockApiGet({ rows: [row({ undone_at: '2026-08-04 10:05:00' })] });
     render(<AuditLog />);
