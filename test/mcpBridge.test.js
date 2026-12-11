@@ -162,7 +162,7 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 26개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 27개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
@@ -171,7 +171,7 @@ describe('C. 실제 앱과 붙여서', () => {
         'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
         'ft_installment_billing_estimate', 'ft_installments',
-        'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals',
+        'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals', 'ft_recommend_card',
         'ft_resolve_category', 'ft_resolve_merchant', 'ft_resolve_period', 'ft_revolving', 'ft_savings',
         'ft_search_transactions', 'ft_spending_query', 'ft_status', 'ft_top_merchants',
       ],
@@ -882,6 +882,150 @@ describe('G. 자연어 해석·질의 툴과 프롬프트(#745)', () => {
     // merchant 를 여러 번 주면 하나라도 맞는 결제를 센다.
     const multi = await api('GET', `/api/transactions/summary/spending?from=${THIS_MONTH}-01&to=${TODAY}&merchant=${encodeURIComponent('테스트2점')}&merchant=${encodeURIComponent('테스트마트')}`);
     assert.equal(multi.body.total, 38000);
+  });
+});
+
+describe('H. 대화형 카드 추천(#747)', () => {
+  const H_PORT = PORT + 5;
+  const H_BASE = `http://127.0.0.1:${H_PORT}`;
+  // 2월 지출이 0원이라 실적 조건 30만원인 A 는 3월에 미달이다.
+  // 3월에 A 로 25만원을 써 두어, 10만원 결제면 이번 달(4월 혜택 기준) 실적이 채워진다.
+  const AS_OF = '2026-03-10';
+  let server;
+  let mcp;
+  let food;
+  let household;
+  let cardA;
+  let cardB;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${H_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(args) {
+    const res = await mcp.client.callTool({ name: 'ft_recommend_card', arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  async function addCard(pmName, product, extra = {}) {
+    const pm = await api('POST', '/api/payment-methods', { name: pmName, type: '신용' });
+    assert.equal(pm.status, 201, pm.text);
+    const created = await api('POST', '/api/card-products', {
+      payment_method_id: pm.body.id, issuer: '테스트카드사', product_name: product, card_type: '신용', ...extra,
+    });
+    assert.ok([200, 201].includes(created.status), created.text);
+    const list = await api('GET', '/api/card-products');
+    return { pm: pm.body.id, card: list.body.data.find((c) => c.product_name === product).id };
+  }
+
+  async function addBenefit(body) {
+    const b = await api('POST', '/api/card-benefits', { benefit_type: '할인', ...body });
+    assert.ok([200, 201].includes(b.status), b.text);
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: H_PORT });
+    try {
+      const cats = (await api('GET', '/api/categories')).body;
+      // 시드 분류(합성): 「식비」, 「생활용품」. «장보기» 는 생활용품 별칭 묶음이다.
+      food = cats.find((c) => c.name === '식비').id;
+      household = cats.find((c) => c.name === '생활용품').id;
+      const a = await addCard('테스트H-A결제수단', '테스트H-A카드', { prev_month_threshold: 300000 });
+      cardA = a.card;
+      await addBenefit({ card_product_id: cardA, category_id: food, rate: 5, memo: '비밀 메모' });
+      const pol = await api('POST', '/api/card-policies', {
+        payment_method_id: a.pm, months: 3, policy_type: '무이자', effective_from: '2026-01-01',
+      });
+      assert.equal(pol.status, 201, pol.text);
+      const c = await addCard('테스트H-C결제수단', '테스트H-C카드');
+      await addBenefit({ card_product_id: c.card, category_id: household, rate: 3 });
+      assert.equal((await api('DELETE', `/api/card-products/${c.card}`)).status, 200);
+      for (const [merchant, amount, pm] of [['테스트마트 본점', 20000, c.pm], ['다른가게', 250000, a.pm]]) {
+        const tx = await api('POST', '/api/transactions', {
+          date: merchant === '다른가게' ? '2026-03-05' : '2026-03-02', amount, merchant, category_id: food, payment_method_id: pm,
+        });
+        assert.equal(tx.status, 201, tx.text);
+      }
+      mcp = await connect({ config: { baseUrl: H_BASE, writeEnabled: false } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('H-1. 활성 카드가 1장이면 순위 없이, 해석과 미달 사유를 낸다(비활성 카드 제외)', async () => {
+    const s = await call({ purchaseText: '테스트마트 장보기', amount: 100000, date: AS_OF });
+    assert.equal(s.estimated, true);
+    assert.equal(s.comparable, false);
+    assert.equal(s.recommendation, null);
+    assert.deepEqual(s.ranking.map((r) => r.cardProductId), [cardA]);
+    assert.equal(s.ranking[0].rank, null);
+    assert.equal(s.ranking[0].benefit.value, 0);
+    assert.match(s.ranking[0].reason, /전월실적 미달/);
+    assert.match(s.ranking[0].thresholdStatus, /300,000원 부족/);
+    assert.match(s.ranking[0].appliedRule, /5%/);
+    // 가맹점의 지난 거래 분류(식비)와 말의 분류(생활용품)가 달라 확신이 낮다.
+    assert.equal(s.interpreted.merchant, '테스트마트 본점');
+    assert.equal(s.interpreted.categoryId, food);
+    assert.equal(s.interpreted.how, 'merchant-history(exact)');
+    assert.equal(s.interpreted.confidence, '낮음');
+    assert.deepEqual(s.alternatives.map((a) => a.categoryId), [household]);
+    // 이번 달 25만원 + 이 결제 10만원 → 실적 30만원을 채운다. 추천이 아니라 정보다.
+    assert.deepEqual(s.alsoConsider.map((x) => [x.cardProductId, x.kind]), [[cardA, 'meets-threshold']]);
+    assert.ok(!hasKeyDeep(s, 'memo'));
+  });
+
+  test('H-2. 카드가 2장이면 혜택이 큰 카드를 고르고 적용 규칙을 문장으로 낸다', async () => {
+    ({ card: cardB } = await addCard('테스트H-B결제수단', '테스트H-B카드'));
+    await addBenefit({ card_product_id: cardB, merchant_pattern: '테스트마트', rate: 1 });
+    const s = await call({ purchaseText: '테스트마트 장보기', amount: 100000, date: AS_OF });
+    assert.equal(s.comparable, true);
+    assert.equal(s.recommendation.cardProductId, cardB);
+    assert.equal(s.ranking[0].cardProductId, cardB);
+    assert.equal(s.ranking[0].rank, 1);
+    assert.equal(s.ranking[0].benefit.value, 1000);
+    assert.equal(s.ranking[0].reason, null);
+    assert.equal(typeof s.ranking[0].appliedRule, 'string');
+    assert.match(s.ranking[1].reason, /전월실적 미달/);
+  });
+
+  test('H-3. 해외 말이 있으면 해외로 계산하고 수수료 미반영을 알린다', async () => {
+    const s = await call({ purchaseText: '해외직구 신발', amount: 50000, date: AS_OF });
+    assert.equal(s.interpreted.isOverseas, true);
+    assert.equal(s.interpreted.overseasHow, 'text(해외)');
+    assert.ok(s.caveats.some((c) => /수수료/.test(c)));
+    const domestic = await call({ purchaseText: '해외직구 신발', amount: 50000, date: AS_OF, isOverseas: false });
+    assert.equal(domestic.interpreted.isOverseas, false);
+    assert.equal(domestic.interpreted.overseasHow, 'given');
+  });
+
+  test('H-4. 할부면 카드마다 그 개월 수의 무이자 정책을 싣는다', async () => {
+    const s = await call({ purchaseText: '테스트마트', amount: 100000, date: AS_OF, installmentMonths: 3 });
+    assert.equal(s.interpreted.paymentStyle, '할부');
+    const a = s.ranking.find((r) => r.cardProductId === cardA);
+    const b = s.ranking.find((r) => r.cardProductId === cardB);
+    assert.equal(a.installment.note, '3개월 무이자');
+    assert.equal(b.installment.policy, null);
+    assert.ok(s.caveats.some((c) => /할부 수수료/.test(c)));
+  });
+
+  test('H-5. 분류를 주면 해석을 건너뛰고 대안을 내지 않는다', async () => {
+    const s = await call({ purchaseText: '테스트마트 장보기', amount: 100000, date: AS_OF, categoryId: household });
+    assert.equal(s.interpreted.categoryId, household);
+    assert.equal(s.interpreted.confidence, '높음');
+    assert.deepEqual(s.alternatives, []);
   });
 });
 

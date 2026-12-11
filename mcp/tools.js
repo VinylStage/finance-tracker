@@ -3,6 +3,7 @@ const { won } = require('./format');
 const { summarizeBenefit } = require('./benefitSummary');
 const { resolvePeriodText } = require('./period');
 const { scoreCategories, scoreMerchants } = require('./resolve');
+const rec = require('./recommend');
 
 // 툴 정의(ADR 0011).
 //
@@ -292,6 +293,66 @@ async function resolveMerchant(client, text) {
   const res = await client.get(`/api/transactions/suggest/merchants?limit=${MERCHANT_POOL}`);
   const r = scoreMerchants(text, (res && res.data) || []);
   return { text, term: r.term, terms: r.terms, ambiguous: r.ambiguous, candidates: r.candidates };
+}
+
+// ── 대화형 카드 추천(#747) ──
+const PAYMENT_STYLES = ['일시불', '할부', '리볼빙'];
+
+async function estimateRows(client, p) {
+  const res = await client.get(`/api/card-strategy/estimate${query({
+    amount: p.amount,
+    category_id: p.categoryId === null ? undefined : p.categoryId,
+    merchant: p.merchant || undefined,
+    payment_style: p.paymentStyle,
+    is_overseas: p.isOverseas ? '1' : '0',
+    asOf: p.asOf,
+  })}`);
+  return { rows: (res && res.data) || [], comparable: Boolean(res && res.comparable), asOf: res && res.asOf };
+}
+
+function simpleThreshold(r) {
+  if (!r) return null;
+  return {
+    spend: r.spend,
+    required: r.threshold,
+    met: Boolean(r.met),
+    shortfall: r.met ? 0 : r.shortfall,
+    period: r.period ? { from: r.period.start, to: r.period.end } : null,
+  };
+}
+
+// 적용된 혜택 줄만 문장으로 푼다. 카드마다 혜택 목록·구간을 한 번씩 읽는다.
+async function ruleTexts(client, rows) {
+  const out = new Map();
+  const cards = [...new Set(rows.filter((r) => r.applied).map((r) => r.cardProductId))];
+  for (const id of cards) {
+    const [tiersRes, benefitsRes] = await Promise.all([
+      client.get(`/api/card-strategy/tiers/${id}`),
+      client.get(`/api/card-benefits${query({ card_product_id: id })}`),
+    ]);
+    const tiers = (tiersRes && tiersRes.data) || [];
+    for (const b of (benefitsRes && benefitsRes.data) || []) out.set(b.id, summarizeBenefit(b, tiers).summary);
+  }
+  return out;
+}
+
+function rankingOf(rows, thresholdById, texts, benefitMonth) {
+  return rows.map((r, i) => {
+    const e = rec.explainCard(r, simpleThreshold(thresholdById.get(r.cardProductId)), texts, benefitMonth);
+    return {
+      rank: i + 1,
+      cardProductId: r.cardProductId,
+      card: `${r.issuer} ${r.productName}`,
+      issuer: r.issuer,
+      productName: r.productName,
+      benefit: won(r.benefit),
+      estimatedBenefit: won(r.benefit),
+      appliedRule: e.appliedRule,
+      thresholdStatus: e.thresholdStatus,
+      reason: e.reason,
+      caveats: e.caveats,
+    };
+  });
 }
 
 const TOOLS = [
@@ -873,6 +934,144 @@ const TOOLS = [
         comparable,
         ...recommendationOf(cards, comparable),
         cards,
+        assumptions,
+      };
+    },
+  },
+  {
+    name: 'ft_recommend_card',
+    title: '이 결제 어느 카드로? (근거 포함 추천)',
+    description: '«코스트코 장보기» «해외직구» 같은 말과 금액을 받아, 말을 내 가맹점·분류로 해석한 뒤 카드별 혜택을 추정해 순서대로 돌려준다. 카드마다 적용된 혜택 문장, 전월실적 상태, 0원이면 그 이유를 싣는다. 해석(interpreted)은 항상 싣고, 확신이 낮으면 대안 분류별 결과(alternatives)를 같이 준다. 결과는 추정이다 — 답할 때 «추정» 이라고 말하고, 어떻게 해석했는지 밝힌다. 활성 카드가 2장 미만이면 순위를 매기지 않는다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        purchaseText: { type: 'string', minLength: 1, description: '무엇을 어디서 사는지 사용자가 한 말. 예: 코스트코 장보기' },
+        amount: { type: 'integer', minimum: 1, description: '결제 금액(원). 해외결제면 원화 환산액' },
+        date: { ...YMD, description: '결제일. 없으면 오늘' },
+        paymentStyle: { type: 'string', enum: PAYMENT_STYLES, description: '결제방식. 없으면 일시불로 본다' },
+        installmentMonths: { type: 'integer', minimum: 2, maximum: 36, description: '할부 개월 수(할부일 때)' },
+        isOverseas: { type: 'boolean', description: '해외결제인가. 없으면 말에서 짐작한다(해외·직구·아마존 등)' },
+        categoryId: { ...ID, description: '분류를 이미 정했으면 그 id(ft_resolve_category). 주면 해석을 건너뛴다' },
+      },
+      required: ['purchaseText', 'amount'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const asOf = args.date || localToday();
+      const paymentStyle = args.paymentStyle || (args.installmentMonths ? '할부' : '일시불');
+      const cats = (await client.get('/api/categories')) || [];
+      const tokens = rec.purchaseTokens(args.purchaseText);
+
+      // 1. 가맹점: 저장된 이름이 있으면 그 이름으로 혜택 규칙을 맞춘다.
+      const merchantsRes = await client.get(`/api/transactions/suggest/merchants?limit=${MERCHANT_POOL}`);
+      const m = rec.pickMerchant(tokens, (merchantsRes && merchantsRes.data) || [], cats);
+      const merchant = m.stored || m.token || null;
+
+      // 2. 분류: 사용자 지정 > 그 가맹점의 지난 거래 분류 > 말.
+      let history = null;
+      if (m.stored && !m.ambiguous) {
+        history = await client.get(`/api/transactions/suggest/category${query({ merchant: m.stored })}`);
+      }
+      const words = rec.scoreCategoryTokens(tokens, cats);
+      const decided = rec.decideCategory({
+        givenId: args.categoryId ?? null,
+        history: history ? { categoryId: history.category_id ?? null, confidence: history.confidence } : null,
+        words,
+        categories: cats,
+      });
+
+      // 3. 해외 여부
+      const overseasWord = args.isOverseas === undefined ? rec.detectOverseas(args.purchaseText) : null;
+      const isOverseas = args.isOverseas === undefined ? Boolean(overseasWord) : Boolean(args.isOverseas);
+
+      // 4. 추정 + 전월실적(이번 달 혜택) + 이번 달 실적(다음 달 혜택)
+      const base = { amount: args.amount, merchant, paymentStyle, isOverseas, asOf };
+      const main = await estimateRows(client, { ...base, categoryId: decided.categoryId });
+      const nextFirst = `${nextMonth(asOf.slice(0, 7))}-01`;
+      const [thNow, thNext] = await Promise.all([
+        client.get(`/api/card-strategy/thresholds${query({ asOf })}`),
+        client.get(`/api/card-strategy/thresholds${query({ asOf: nextFirst })}`),
+      ]);
+      const thresholdById = new Map(((thNow && thNow.data) || []).map((r) => [r.cardProductId, r]));
+      const texts = await ruleTexts(client, main.rows);
+      const benefitMonth = asOf.slice(0, 7);
+      const ranking = rankingOf(main.rows, thresholdById, texts, benefitMonth);
+      // 카드 1장이면 순위를 매기지 않는다. 비교 대상이 없는 것과 비교해서 이긴 것은 다르다.
+      if (!main.comparable) for (const r of ranking) r.rank = null;
+
+      // 5. 할부면 카드마다 그 개월 수의 무이자 정책
+      if (paymentStyle === '할부' && args.installmentMonths) {
+        const products = await client.get('/api/card-products?include_inactive=1');
+        const pmOf = new Map(((products && products.data) || []).map((p) => [p.id, p.payment_method_id]));
+        for (const r of ranking) {
+          const pm = pmOf.get(r.cardProductId);
+          const pol = pm ? await client.get(`/api/card-policies/effective${query({
+            payment_method_id: pm, months: args.installmentMonths, on: asOf,
+          })}`) : null;
+          r.installment = rec.installmentText(pol && pol.data, args.installmentMonths);
+        }
+      }
+
+      // 6. 확신이 낮으면 대안 분류로도 계산한다.
+      const alternatives = [];
+      if (decided.confidence === rec.CONFIDENCE.LOW) {
+        for (const id of decided.alternativeIds) {
+          const alt = await estimateRows(client, { ...base, categoryId: id });
+          const top = alt.rows[0];
+          alternatives.push({
+            categoryId: id,
+            category: (cats.find((c) => c.id === id) || {}).name || null,
+            topCard: top && top.benefit > 0 ? `${top.issuer} ${top.productName}` : null,
+            topBenefit: won(top ? top.benefit : 0),
+            ranking: alt.rows.map((r) => ({ cardProductId: r.cardProductId, card: `${r.issuer} ${r.productName}`, benefit: won(r.benefit) })),
+          });
+        }
+      }
+
+      const caveats = [];
+      if (isOverseas) {
+        caveats.push('해외결제 수수료(브랜드·해외이용 수수료)와 환율 차이는 계산에 없다. 금액은 원화 환산액으로 본다.');
+        if (overseasWord) caveats.push(`말에 «${overseasWord}» 가 있어 해외결제로 봤다. 원화로 결제하는 국내 사이트면 isOverseas=false 로 다시 묻는다.`);
+      }
+      if (!m.stored && merchant) caveats.push(`«${merchant}» 는 저장된 가맹점에 없어 이 말 그대로 혜택 규칙에 맞췄다.`);
+      if (m.ambiguous) caveats.push('비슷한 가맹점이 여럿이라 지난 거래 분류를 쓰지 않았다.');
+      if (paymentStyle === '할부') caveats.push('할부 수수료는 혜택에서 빼지 않았다. installment 를 같이 본다.');
+      if (decided.confidence === rec.CONFIDENCE.NONE) caveats.push('분류를 정하지 못해 가맹점 규칙과 분류 무관 혜택만 계산했다.');
+
+      const assumptions = [
+        '추정값이다. 실제 혜택은 카드사 명세서가 기준이다.',
+        THRESHOLD_ASSUMPTION,
+        '한도 잔여는 앱에 기록된 이번 달 1일~결제일 거래로 다시 계산한 값이다.',
+        '카드사는 가맹점 업종으로 혜택을 가른다. 앱 분류와 카드사 업종이 다르면 결과가 달라진다.',
+        '더 안 쓰는 카드는 후보에서 빠진다.',
+      ];
+      if (!args.paymentStyle) assumptions.push(`결제방식을 주지 않아 ${paymentStyle}로 계산했다.`);
+
+      return {
+        estimated: true,
+        asOf: main.asOf || asOf,
+        interpreted: {
+          text: args.purchaseText,
+          tokens,
+          merchant,
+          merchantHow: m.stored ? `stored(${m.token})` : (merchant ? 'text' : 'none'),
+          merchantCandidates: m.candidates.slice(0, 5).map((c) => c.merchant),
+          categoryId: decided.categoryId,
+          category: decided.category,
+          how: decided.how,
+          confidence: decided.confidence,
+          isOverseas,
+          overseasHow: args.isOverseas !== undefined ? 'given' : (overseasWord ? `text(${overseasWord})` : 'default-domestic'),
+          paymentStyle,
+        },
+        comparable: main.comparable,
+        ...recommendationOf(ranking, main.comparable),
+        ranking,
+        alternatives,
+        alsoConsider: rec.alsoConsiderOf((thNext && thNext.data) || [], args.amount, `${nextFirst.slice(0, 7)}`),
+        caveats,
         assumptions,
       };
     },
