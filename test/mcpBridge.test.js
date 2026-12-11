@@ -109,13 +109,15 @@ describe('B. 쓰기 게이트', () => {
     }
   });
 
-  test('B-4. 모든 툴이 annotation 을 갖고, 지금 툴은 전부 읽기 전용이다', () => {
+  test('B-4. 모든 툴이 annotation 을 갖고, 쓰기 툴은 전월실적 제외 토글 하나뿐이다', () => {
     for (const t of TOOLS) {
       assert.equal(typeof t.annotations.readOnlyHint, 'boolean', t.name);
       assert.equal(typeof t.annotations.destructiveHint, 'boolean', t.name);
       assert.equal(typeof t.annotations.idempotentHint, 'boolean', t.name);
-      assert.equal(t.write, false, t.name);
+      // 읽기 전용 표시와 쓰기 게이트가 어긋나면 안 된다.
+      assert.equal(t.annotations.readOnlyHint, !t.write, t.name);
     }
+    assert.deepEqual(TOOLS.filter((t) => t.write).map((t) => t.name), ['ft_toggle_threshold_exclusion']);
   });
 });
 
@@ -160,13 +162,15 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 16개가 목록에 있다', async () => {
+  test('C-1. 읽기 툴 22개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
       [
-        'ft_budget_vs_actual', 'ft_cashflow', 'ft_category_breakdown', 'ft_compare_periods',
-        'ft_debt_interest_projection', 'ft_debts', 'ft_installment_billing_estimate', 'ft_installments',
+        'ft_budget_vs_actual', 'ft_card_benefits', 'ft_card_billing', 'ft_card_missed_benefit',
+        'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
+        'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
+        'ft_installment_billing_estimate', 'ft_installments',
         'ft_list_categories', 'ft_list_payment_methods', 'ft_monthly_totals', 'ft_revolving', 'ft_savings',
         'ft_search_transactions', 'ft_status', 'ft_top_merchants',
       ],
@@ -549,6 +553,199 @@ describe('E. 거래·집계 조회 툴(#740)', () => {
     assert.equal((await api('GET', '/api/transactions/summary/budget-status?month=2026-13')).status, 400);
     assert.equal((await api('GET', '/api/transactions/summary/top-merchants')).status, 400);
     assert.equal((await api('GET', '/api/transactions/summary/top-merchants?from=2026-02-01&to=2026-01-01')).status, 400);
+  });
+});
+
+describe('F. 카드 혜택·전월실적 툴(#742)', () => {
+  const F_PORT = PORT + 3;
+  const F_BASE = `http://127.0.0.1:${F_PORT}`;
+  // #398 회귀 금액. 결제일 25일·마감일 11일 카드, 실적조건 40만원.
+  // 청구 이용기간(1/12~2/11)으로 재면 321,394원(미달), 전월 달력월로 재면 403,054원(충족).
+  const AS_OF = '2026-02-20';
+  let server;
+  let mcp;
+  let mcpWrite;
+  let expenseCat;
+  let pmA;
+  let cardA;
+  let txEarly;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${F_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(name, args = {}, conn = mcp) {
+    const res = await conn.client.callTool({ name, arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  async function addCard(pmName, product, extra = {}) {
+    const pm = await api('POST', '/api/payment-methods', { name: pmName, type: '신용' });
+    assert.equal(pm.status, 201, pm.text);
+    const created = await api('POST', '/api/card-products', {
+      payment_method_id: pm.body.id, issuer: '테스트카드사', product_name: product, card_type: '신용', ...extra,
+    });
+    assert.ok([200, 201].includes(created.status), created.text);
+    const list = await api('GET', '/api/card-products');
+    return { pm: pm.body.id, card: list.body.data.find((c) => c.product_name === product).id };
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: F_PORT });
+    try {
+      expenseCat = (await api('GET', '/api/categories')).body.find((c) => c.major_type === '선택지출').id;
+      ({ pm: pmA, card: cardA } = await addCard('테스트A결제수단', '테스트A카드', {
+        statement_close_day: 11, billing_cycle_day: 25, prev_month_threshold: 400000,
+      }));
+      const tiers = await api('PUT', `/api/card-strategy/tiers/${cardA}`, {
+        tiers: [{ min_spend: 400000, rate: null, label: '40만 이상', monthly_cap: 20000 }],
+      });
+      assert.equal(tiers.status, 200, tiers.text);
+      const benefit = await api('POST', '/api/card-benefits', {
+        card_product_id: cardA, category_id: expenseCat, benefit_type: '할인', rate: 5,
+        rule: { kind: 'rate', rate: 5, caps: [{ window: 'transaction', amount: 4000 }] },
+        memo: '비밀 혜택 메모',
+      });
+      assert.ok([200, 201].includes(benefit.status), benefit.text);
+      for (const [date, amount] of [['2026-01-05', 81660], ['2026-01-20', 321394]]) {
+        const tx = await api('POST', '/api/transactions', {
+          date, amount, merchant: '테스트가게', category_id: expenseCat, payment_method_id: pmA,
+        });
+        assert.equal(tx.status, 201, tx.text);
+        if (amount === 81660) txEarly = tx.body.id;
+      }
+      mcp = await connect({ config: { baseUrl: F_BASE, writeEnabled: false } });
+      mcpWrite = await connect({ config: { baseUrl: F_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (mcpWrite) await mcpWrite.close();
+    if (server) server.stop();
+  });
+
+  test('F-1. 전월실적은 달력월로 잰다(#398 회귀 금액)', async () => {
+    const s = await call('ft_card_thresholds', { asOf: AS_OF });
+    assert.deepEqual(s.thresholdPeriod, { from: '2026-01-01', to: '2026-01-31' });
+    assert.equal(s.benefitMonth, '2026-02');
+    const a = s.cards.find((c) => c.cardProductId === cardA);
+    assert.equal(a.spend.value, 403054);
+    assert.equal(a.met, true);
+    assert.equal(a.remainingToMeet.value, 0);
+    assert.equal(a.tier.label, '40만 이상');
+    assert.equal(a.tier.monthlyCap.value, 20000);
+    assert.ok(s.assumptions.length >= 2);
+  });
+
+  test('F-2. 청구월과 전월실적 달은 다른 필드다', async () => {
+    const early = await call('ft_card_billing', { purchaseDate: '2026-01-05', paymentMethodId: pmA });
+    const late = await call('ft_card_billing', { purchaseDate: '2026-01-20', paymentMethodId: pmA });
+    // 두 결제는 청구월이 갈리지만(1월 / 2월) 실적은 같은 1월에 잡혀 2월 혜택 자격을 정한다.
+    assert.equal(early.billingMonth, '2026-01');
+    assert.equal(late.billingMonth, '2026-02');
+    assert.equal(early.resolved, true);
+    for (const r of [early, late]) {
+      assert.equal(r.thresholdMonth, '2026-01');
+      assert.equal(r.benefitMonthAffected, '2026-02');
+    }
+    const unknown = await call('ft_card_billing', { purchaseDate: '2026-12-31' });
+    assert.equal(unknown.resolved, false);
+    assert.equal(unknown.benefitMonthAffected, '2027-01');
+  });
+
+  test('F-3. 혜택 목록은 규칙을 문장으로 풀고 한도 두 층을 나눠 싣는다', async () => {
+    const s = await call('ft_card_benefits', { cardProductId: cardA });
+    assert.equal(s.card.productName, '테스트A카드');
+    assert.equal(s.card.prevMonthThreshold.value, 400000);
+    assert.equal(s.thresholdTiers.length, 1);
+    const [b] = s.benefits;
+    assert.equal(b.rate, 5);
+    assert.deepEqual(b.itemCaps.map((c) => [c.window, c.amount.value]), [['transaction', 4000]]);
+    assert.deepEqual(b.cardMonthlyCap.map((c) => [c.tier, c.amount.value]), [['40만 이상', 20000]]);
+    assert.match(b.summary, /건당 4,000원까지/);
+    assert.match(b.summary, /'40만 이상' 구간 20,000원/);
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+    const missing = await mcp.client.callTool({ name: 'ft_card_benefits', arguments: { cardProductId: 99999 } });
+    assert.equal(missing.isError, true);
+  });
+
+  test('F-4. 카드가 1장이면 추천 문장을 내지 않는다', async () => {
+    const s = await call('ft_estimate_card_benefit', { amount: 50000, categoryId: expenseCat, paymentStyle: '일시불', asOf: AS_OF });
+    assert.equal(s.estimated, true);
+    assert.equal(s.comparable, false);
+    assert.equal(s.recommendation, null);
+    assert.match(s.recommendationNote, /2장 미만/);
+    assert.ok(Array.isArray(s.assumptions) && s.assumptions.length > 0);
+    assert.equal(s.cards.length, 1);
+    assert.equal(s.cards[0].benefit.value, 2500);
+  });
+
+  test('F-5. 카드가 2장이면 혜택이 큰 카드를 고르고, 사후 차액을 낸다', async () => {
+    const b = await addCard('테스트B결제수단', '테스트B카드');
+    const benefit = await api('POST', '/api/card-benefits', {
+      card_product_id: b.card, category_id: expenseCat, benefit_type: '적립', rate: 1,
+    });
+    assert.ok([200, 201].includes(benefit.status), benefit.text);
+
+    const s = await call('ft_estimate_card_benefit', { amount: 50000, categoryId: expenseCat, paymentStyle: '일시불', asOf: AS_OF });
+    assert.equal(s.comparable, true);
+    assert.equal(s.recommendation.cardProductId, cardA);
+    assert.equal(s.recommendation.benefit.value, 2500);
+
+    // 1월 결제는 12월 실적(0원)으로 판정된다. A 는 미달이라 0원, B 는 1% —
+    // floor(816.6) + floor(3213.94) = 4,029원.
+    const m = await call('ft_card_missed_benefit', { from: '2026-01-01', to: '2026-01-31' });
+    assert.equal(m.estimated, true);
+    assert.equal(m.comparable, true);
+    assert.equal(m.totalGap.value, 4029);
+    assert.deepEqual(m.byCard.map((c) => c.cardProductId), [b.card]);
+    assert.equal(m.topTransactions[0].actual.cardProductId, cardA);
+    assert.equal(m.topTransactions[0].best.cardProductId, b.card);
+  });
+
+  test('F-6. 실적에 잡힌 거래를 카드별로 낸다', async () => {
+    const s = await call('ft_card_threshold_transactions', { cardProductId: cardA, asOf: AS_OF });
+    assert.deepEqual(s.thresholdPeriod, { from: '2026-01-01', to: '2026-01-31' });
+    assert.equal(s.cards.length, 1);
+    assert.equal(s.cards[0].countedTotal.value, 403054);
+    assert.equal(s.cards[0].transactionCount, 2);
+    assert.equal(s.cards[0].truncated, false);
+    const bad = await mcp.client.callTool({ name: 'ft_card_threshold_transactions', arguments: { cardProductId: 99999 } });
+    assert.equal(bad.isError, true);
+  });
+
+  test('F-7. 제외 토글은 쓰기 플래그가 있어야 보이고, 감사 로그에 mcp 로 남는다', async () => {
+    const hidden = await mcp.client.callTool({ name: 'ft_toggle_threshold_exclusion', arguments: { transactionId: txEarly, excluded: true } });
+    assert.equal(hidden.isError, true);
+    assert.ok((await mcpWrite.client.listTools()).tools.some((t) => t.name === 'ft_toggle_threshold_exclusion'));
+
+    const ex = await call('ft_toggle_threshold_exclusion', { transactionId: txEarly, excluded: true, reason: '테스트 제외' }, mcpWrite);
+    assert.equal(ex.excluded, true);
+    let t = await call('ft_card_thresholds', { asOf: AS_OF });
+    let a = t.cards.find((c) => c.cardProductId === cardA);
+    assert.equal(a.spend.value, 321394);
+    assert.equal(a.met, false);
+    assert.equal(a.remainingToMeet.value, 78606);
+
+    const log = await api('GET', '/api/audit/log?actor=mcp');
+    assert.ok(log.body.data.some((r) => r.table_name === 'card_threshold_exclusions'), log.text.slice(0, 300));
+
+    const back = await call('ft_toggle_threshold_exclusion', { transactionId: txEarly, excluded: false }, mcpWrite);
+    assert.equal(back.wasExcluded, true);
+    t = await call('ft_card_thresholds', { asOf: AS_OF });
+    a = t.cards.find((c) => c.cardProductId === cardA);
+    assert.equal(a.spend.value, 403054);
   });
 });
 
