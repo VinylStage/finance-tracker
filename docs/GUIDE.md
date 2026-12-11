@@ -297,7 +297,23 @@ Claude Code 에서는 이 명령으로 등록합니다.
 claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 ```
 
-지금 쓸 수 있는 도구는 셋입니다: 앱 상태(`ft_status`), 카테고리 목록(`ft_list_categories`), 결제수단 목록(`ft_list_payment_methods`). 카드 승인번호는 어떤 도구도 AI 에 보내지 않습니다.
+지금 쓸 수 있는 도구는 모두 읽기 전용입니다.
+
+- `ft_status`: 앱 상태, 오늘 날짜, 거래가 있는 연도
+- `ft_list_categories`: 카테고리와 월 예산
+- `ft_list_payment_methods`: 결제수단과 카드 상품
+- `ft_installments`: 할부별 남은 회차·월 청구액·수수료, 이번 달 할부 합계
+- `ft_installment_billing_estimate`: 아직 등록하지 않은 할부의 회차별 청구액 미리보기
+- `ft_revolving`: 리볼빙 월별 이월·청구·수수료, 현재 이월 잔액
+- `ft_debts`: 부채 잔액·금리·마이너스통장 한도 여유
+- `ft_debt_interest_projection`: 마이너스통장 하나의 기간별 이자 예측
+- `ft_savings`: 적금의 월 납입액·만기일·예상 수령액
+
+카드 승인번호와 부채 메모는 어떤 도구도 AI 에 보내지 않습니다.
+
+- 할부 목록을 조회해도 데이터는 바뀌지 않습니다. 진행중/완료는 오늘 날짜로 계산해서 보여 줄 뿐입니다.
+- 할부 청구 미리보기는 계산만 합니다. 할부를 등록하지 않습니다.
+- 마이너스통장 이자 예측은 **추정**입니다. 기록된 금리 이후로는 마지막 금리가 그대로 간다고 보고, 새 인출·상환은 없다고 봅니다. 실제 이자는 은행 명세서가 기준입니다.
 
 다른 포트로 띄운 앱(예: 시나리오용 사본)에 붙이려면 `env` 에 `"FT_BASE_URL": "http://127.0.0.1:3001"` 을 넣습니다. 이 기기 주소(127.0.0.1, localhost)만 허용합니다.
 
