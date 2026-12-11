@@ -1748,6 +1748,13 @@
 - **비고**: 모르는 `mode` 나 형식이 어긋난 `startsOn` 은 400. 「프리뷰 → 확인 → 실행」
   에서 실행 쪽이고, 프리뷰는 위 엔드포인트다.
 
+### POST /api/recurring-rules/preview
+이 규칙을 **만들면** 따라잡기가 몇 건을 만드는지 센다(#744). **DB 를 바꾸지 않는다.**
+
+- **Body**: `POST /api/recurring-rules` 와 같다(같은 정규화·검사 함수)
+- **응답**: `{ rule: {category_id, merchant, amount, day_of_month, payment_method_id, payment_style, freq, interval, starts_on, ends_on, month_of_year}, from, to, today, dates: string[], count, totalAmount }`
+- **비고**: 새 규칙은 처리한 달·발생 기록이 없으므로 `windowFor`·`occurrencesBetween` 만으로 `runCatchup` 과 같은 수가 나온다(`newRulePreview`). 시작일이 미래면 `count` 0. 오류는 생성과 같은 400
+
 ### GET /api/recurring-rules/due
 이번 달(기본값) 아직 처리하지 않은 규칙 목록. 대시보드의 "이번 달 반복 거래 확인" 이
 쓴다.
@@ -2117,6 +2124,23 @@
 - **Body**: `{ as_of_date: 'YYYY-MM-DD', amount: 정수(원), memo? }`
 - **동작**: 보유현금 스냅샷을 추가한다(현재시점 리셋). 과거 거래는 지우지 않는다 — 투영의 출발점만 옮긴다
 - **응답**: 201 `{id, as_of_date, amount}` · 400 형식 오류
+
+## draftImport.js
+
+영수증·명세서·문자에서 읽어 낸 거래 초안 입력(#748). 미리보기 → 확인 → 저장(ADR 0008). 파싱은 클라이언트 쪽 LLM 이
+하고 이 라우트는 구조화된 초안만 받는다. 초안 스키마에 카드번호·승인번호·계좌번호 필드는 없다.
+
+### POST /api/draft-import/preview
+- **Body**: `{ source: 'receipt'|'statement'|'sms'|'other', rows: [{ date, amount, merchant, paymentMethodId?, paymentMethodHint?, categoryId?, installmentMonths?, memo? }] }` (200행까지)
+- **동작**: **DB 를 바꾸지 않는다.** 행마다 검사하고(틀린 행은 `valid:false` + `errors`, 전체를 거부하지 않음), 가맹점·메모에 숫자(또는 `*`)가 12자 이상 이어지고 숫자가 4개 이상이면 그 행을 거부한다. 중복 후보 `duplicateOf` = 같은 금액·날짜 ±1일·같아 보이는 가맹점(`installmentDuplicates.merchantMatches`)의 기존 거래 id. 초안 안 중복은 `duplicateInDraft`. `installmentMonths >= 2` 면 `kind:'installment'`. 분류는 지정 > `merchant_category_map` > 같은 이름 가맹점의 최근 수동 거래 분류 > 없음(저장 시 미분류)
+- **응답**: `{ source, rows:[{idx, valid, errors[], warnings[], kind, normalized:{date,amount,merchant,memo,installmentMonths,paymentMethodId,paymentMethod,categoryId,category,categoryBasis}, duplicateOf[], duplicateInDraft}], preview_token, undoable:true }`
+- **오류**: 400 source·rows 오류
+
+### POST /api/draft-import/commit
+- **Body**: 미리보기와 같은 `source`·`rows` + `include`(저장할 행 번호) + `preview_token`
+- **동작**: 다시 계산한 지문이 같을 때만 쓴다. `include` 에 무효 행·할부 행·없는 번호가 있으면 전부 거부한다(400). 한 트랜잭션·한 요청이라 `action_id` 하나. MCP 브리지 요청이면 actor=mcp 라 실행취소 대상이다(오너 결정 2026-12-11). 결제방식은 일시불
+- **응답**: 201 `{ ok:true, imported, transactionIds[], skipped:[{idx, reason:'invalid'|'installment'|'not_included'}], action_id }`
+- **오류**: 428 `{preview_required:true}` · 409 `{preview_stale:true}` · 400
 
 ## merchantCategories.js
 

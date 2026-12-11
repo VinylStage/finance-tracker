@@ -32,7 +32,7 @@ CSS 에서 사라진다.
 
 <!-- inventory:start -->
 
-### 백엔드 라우트 (27개 파일 / API 마운트 27개)
+### 백엔드 라우트 (28개 파일 / API 마운트 28개)
 
 | 마운트 | 파일 |
 |---|---|
@@ -51,6 +51,7 @@ CSS 에서 사라진다.
 | `/api/data` | `data.js` |
 | `/api/data-integrity` | `dataIntegrity.js` |
 | `/api/debts` | `debts.js` |
+| `/api/draft-import` | `draftImport.js` |
 | `/api/exchange` | `exchange.js` |
 | `/api/export` | `export.js` |
 | `/api/guide` | `guide.js` |
@@ -64,9 +65,9 @@ CSS 에서 사라진다.
 | `/api/stocks` | `stocks.js` |
 | `/api/transactions` | `transactions.js` |
 
-### 서비스 (29개)
+### 서비스 (30개)
 
-`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
+`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
 
 ### 프론트엔드 페이지 (13개)
 
@@ -228,6 +229,12 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
   그 파일을 동적 import 로 읽어(`mcp/budget.js`) 화면과 같은 함수로 판정한다. 재료는 `GET /api/transactions/summary/budget-projection` 이
   «오늘까지 쓴 것 / 오늘 뒤로 기록된 회차 / 반복거래 예정분 / 추세 바탕(manual 만)» 으로 나눠 주고, 월말 추정은 브리지가 계산한다.
   정해진 지출과 추세를 섞지 않는다. 푸시 알림은 없다(물을 때 답하는 점검)
+- 반복 거래 툴(#744): 조회 3개는 기존 라우트를 감싼다. 등록 툴은 `dryRun` 기본 true 로 `POST /api/recurring-rules/preview` 를 먼저 부른다.
+  그 프리뷰는 `recurringCatchup.newRulePreview` 로, 따라잡기와 같은 `windowFor`·`occurrencesBetween` 을 써서 센 수가 실제 생성 수와 같다.
+  등록 툴은 따라잡기를 돌리지 않는다(시스템 작업이라 되돌리기 단위가 갈린다). 규칙 삭제 툴은 없다(#681 선행)
+- 초안 입력(#748): 파싱은 클라이언트 LLM, 앱은 `routes/draftImport.js` + `services/draftImport.js` 에서 검사·중복 판정(할부 중복 탐지의
+  `merchantMatches` 재사용)·저장만 한다. 초안 스키마에 카드·승인·계좌번호 필드가 없고, 긴 숫자열은 거부한다. 할부 초안은 저장하지 않는다(ADR 0001).
+  저장은 한 요청이라 action 하나, MCP 요청이면 actor=mcp 로 되돌릴 수 있다
 - 미분류 가맹점 분류(#746): 분류는 AI 가 고르고 앱은 판단하지 않는다. `ft_list_uncategorized` → `ft_categorize_preview`(DB 불변) →
   사용자 확인 → `ft_categorize_apply`(쓰기 게이트). 서버는 `routes/merchantCategories.js` + `services/merchantCategorize.js` 로,
   기존 프리뷰 토큰 패턴(ADR 0008, 지시를 다시 받아 재계산한 지문 비교)을 따른다. `remember` 는 `merchant_category_map.source='llm_confirmed'`
