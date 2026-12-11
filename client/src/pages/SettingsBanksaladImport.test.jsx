@@ -26,10 +26,11 @@ const PREVIEW = {
   totals: { new: 12345, newAmount: 98765, categorized: 10 },
   methods: [{
     method: '가나 합성카드', paymentMethod: '가나카드', new: 12345, newAmount: 98765,
-    skipped: { before_since: 0, refund_pair: 2, refund_unpaired: 1, installment: 1, recurring: 0, duplicate: 20, paid_by_card: 0 },
+    skipped: { before_since: 0, excluded: 4, refund_pair: 2, refund_unpaired: 1, installment: 1, recurring: 0, duplicate: 20, paid_by_card: 0 },
   }],
   unmapped: [{ method: '합성 페이머니', rows: 3, reason: 'not_card' }],
   unpairedRefunds: [{ method: '가나 합성카드', date: '2026-11-05', amount: -140000, merchant: '합성 캐시백' }],
+  excludeUnmatched: [{ index: 2, date: '2026-12-01', amount: -1000 }],
 };
 
 const xlsx = () => new File(['bin'], 'banksalad.xlsx', {
@@ -72,6 +73,8 @@ describe('뱅크샐러드 가져오기', () => {
     expect(sec.getByText(/결제·환불 짝 2/)).toBeTruthy();
     expect(sec.getByText(/등록된 할부 1/)).toBeTruthy();
     expect(sec.getByText(/합성 페이머니\(3건\)/)).toBeTruthy();
+    expect(sec.getByText(/제외 목록 4/)).toBeTruthy();
+    expect(sec.getByText(/3번 2026-12-01 -1,000원/)).toBeTruthy();
   });
 
   it('가져오기 버튼을 눌러야 저장 요청을 보낸다', async () => {

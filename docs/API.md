@@ -1665,7 +1665,7 @@
 
 ## banksaladImport.js
 
-뱅크샐러드 「가계부 내역」 엑셀의 **지출**(카드, 매핑한 간편결제 등)을 거래로 넣는다(#816, #818). 판정은
+뱅크샐러드 「가계부 내역」 엑셀의 **지출**(카드, 매핑한 간편결제 등)을 거래로 넣는다(#816, #818, #820). 판정은
 `services/banksaladImport` 가 하고, 미리보기와 실행이 같은 계획(`planImport`)을 쓴다.
 쓰기는 한 트랜잭션이고 `actor` 는 `import` 다(#298).
 
@@ -1679,8 +1679,13 @@
   (기본 분류값)는 키워드가 되지 않는다. 못 붙인 것은 넣지 않고 `unmapped` 로 알린다.
 - 덮어쓰기: DB 옆 `banksalad-mapping.json`(기본 `data/`, gitignore 대상. 경로는 `BANKSALAD_MAPPING_PATH`
   로 바꿀 수 있다). `{ "paymentMethods": { "<뱅크샐러드 결제수단>": "<결제수단 이름>" | null },
-  "categories": { "<대분류>/<소분류>" | "<대분류>": { "major_type", "name" } } }`. `null` 은 넣지 않음.
-  개인 카드 이름이 들어가므로 저장소에 두지 않는다.
+  "categories": { "<대분류>/<소분류>" | "<대분류>": { "major_type", "name" } },
+  "exclude": [{ "date": "YYYY-MM-DD", "amount": <파일 금액 그대로, 정수·부호 포함>, "method"?: "<뱅크샐러드 결제수단>",
+  "merchant"?: "<내용>" }] }`. `null` 은 넣지 않음. 개인 카드 이름이 들어가므로 저장소에 두지 않는다.
+- 제외 목록(#820): `exclude` 항목 하나가 맞는 행 하나를 넣지 않는다(`excluded`). 부분 취소된 할부(매달 원래
+  회차 청구 + 환급), 할부 전환(총액이 원 결제와 다름)처럼 규칙으로 맞출 수 없는 행을 위한 것이다. 환불
+  짝짓기보다 먼저 적용한다. 가져올 대상 행 중 어디에도 안 맞은 항목은 `excludeUnmatched` 로 돌려준다.
+  형식이 틀린 항목이 있으면 400 — 조용히 무시하면 빼려던 행이 들어간다.
 - 기준일은 두지 않는다(#818). 앱 기록이 띄엄띄엄이라 「마지막 입력일 이후만」 으로 자르면 그 앞의
   빈 기간이 채워지지 않는다. 범위를 줄이려면 `since` 를 쓴다(`before_since`).
 - 환불(지출인데 양수 금액)은 같은 파일의 앞선 같은 금액 결제(같은 결제수단 우선, 없으면 다른
@@ -1688,7 +1693,10 @@
   결제(90일 안)를 찾아 있으면 음수로 넣고, 없으면 넣지 않고 `unpairedRefunds` 로 돌려준다
   (`refund_unpaired`). 캐시백·부분 취소를 지출 감소로 넣지 않기 위해서다.
 - 할부: 등록된 할부와 (결제수단, 구매일, 총액)이 맞거나, (결제수단, 월 청구액)이 맞고 날짜가 구매월~
-  마지막 청구월 안이면(할부 하나당 달마다 한 번) `installment`.
+  마지막 청구월 안이면(할부 하나당 달마다 한 번) `installment`. 카드가 아닌 결제수단의 행은 자기 결제수단
+  할부에 더해 **카드 결제수단에 등록된 할부**도 같은 규칙으로 본다(#820). 간편결제로 산 카드 할부는 회차가
+  간편결제 쪽 행으로 찍히기 때문이다. 할부 한 건의 달별 회차는 결제수단과 상관없이 한 번만 쓴다.
+  카드 결제수단의 행은 다른 카드의 할부와 맞추지 않는다.
 - 기존 거래: 같은 결제수단·금액이고 날짜가 ±1일(반복 규칙 거래는 ±3일) 안이면 그 거래 하나를 쓰고
   건너뛴다(`duplicate` / `recurring`). 기존 거래 하나는 한 행에만 쓰인다.
 - 카드가 아닌 결제수단(유형이 `신용`·`체크` 가 아닌 것, 예: 간편결제를 `현금성 결제` 로 매핑)의 행은
@@ -1710,17 +1718,18 @@
     "methods": [{ "method": "string", "paymentMethod": "string", "paymentMethodId": "number",
                   "paymentMethodType": "string", "mapping": "keyword | override",
                   "rows": "number", "new": "number", "newAmount": "number", "refunds": "number",
-                  "skipped": { "before_since", "refund_pair", "refund_unpaired", "installment",
+                  "skipped": { "before_since", "excluded", "refund_pair", "refund_unpaired", "installment",
                                "recurring", "duplicate", "paid_by_card" } }],
     "unmapped": [{ "method": "string", "rows": "number",
                    "reason": "not_card | no_match | ambiguous | excluded | override_not_found" }],
     "unpairedRefunds": [{ "method", "date", "amount": "음수", "merchant" }],
+    "excludeUnmatched": [{ "index": "number (0부터)", "date", "amount", "method?", "merchant?" }],
     "totals": { "new": "number", "newAmount": "number", "categorized": "number",
                 "byMonth": { "YYYY-MM": { "count": "number", "amount": "number" } } }
   }
   ```
 - **비고**: 시트 `가계부 내역` 이 없거나 열 제목(날짜·타입·금액·결제수단)을 못 찾으면 400.
-  매핑 파일이 JSON 이 아니면 400, `since` 형식이 틀려도 400. `invalid` 에는 가맹점명을 넣지 않는다.
+  매핑 파일이 JSON 이 아니거나 `exclude` 형식이 틀리면 400, `since` 형식이 틀려도 400. `invalid` 에는 가맹점명을 넣지 않는다.
 
 ## cardImport.js
 
