@@ -1397,6 +1397,42 @@
   - 400: `month` 형식 오류
   - 500: DB 오류
 
+### GET /summary/budget-projection
+- **Method**: GET
+- **Path**: `/api/transactions/summary/budget-projection`
+- **요청 파라미터**:
+  - `month`: 조회할 달 (YYYY-MM, 선택. 없으면 이번 달)
+- **응답 스키마**: 예산이 있는 활성 카테고리마다 월말 추정의 재료를 나눠서 준다(#750). 추정·판정은 호출부가 한다
+  ```json
+  {
+    "month": "YYYY-MM",
+    "today": "YYYY-MM-DD",
+    "state": "past | current | future",
+    "daysInMonth": number,
+    "elapsedDays": number,
+    "data": [
+      {
+        "id": number,
+        "name": string,
+        "major_type": string,
+        "monthly_budget": number,
+        "spent": number,
+        "spentToDate": number,
+        "recordedAhead": number,
+        "recurringAhead": number,
+        "trendBase": number
+      }
+    ]
+  }
+  ```
+  - `spent` 는 `budget-status` 와 같은 값(그 달 전체)이고 `spentToDate + recordedAhead` 와 같다
+  - `recordedAhead`: 오늘 뒤 날짜로 이미 기록된 거래. 할부 회차는 늘 «할부회차금» 분류라 다른 분류에서는 대개 0
+  - `recurringAhead`: 오늘 뒤 반복거래 발생분 중 아직 거래가 없는 것의 합
+  - `trendBase`: 오늘까지 직접 입력·임포트(`origin='manual'`) 거래만. 파생·반복 거래는 빠진다
+- **에러 케이스**:
+  - 400: `month` 형식 오류
+  - 500: DB 오류
+
 ### GET /summary/top-merchants
 - **Method**: GET
 - **Path**: `/api/transactions/summary/top-merchants`
@@ -1711,6 +1747,13 @@
 - **응답 스키마**: `{ "ok": true, "data": { "ok": true, "mode": "string", "ruleId": "number", "today": "string" } }`
 - **비고**: 모르는 `mode` 나 형식이 어긋난 `startsOn` 은 400. 「프리뷰 → 확인 → 실행」
   에서 실행 쪽이고, 프리뷰는 위 엔드포인트다.
+
+### POST /api/recurring-rules/preview
+이 규칙을 **만들면** 따라잡기가 몇 건을 만드는지 센다(#744). **DB 를 바꾸지 않는다.**
+
+- **Body**: `POST /api/recurring-rules` 와 같다(같은 정규화·검사 함수)
+- **응답**: `{ rule: {category_id, merchant, amount, day_of_month, payment_method_id, payment_style, freq, interval, starts_on, ends_on, month_of_year}, from, to, today, dates: string[], count, totalAmount }`
+- **비고**: 새 규칙은 처리한 달·발생 기록이 없으므로 `windowFor`·`occurrencesBetween` 만으로 `runCatchup` 과 같은 수가 나온다(`newRulePreview`). 시작일이 미래면 `count` 0. 오류는 생성과 같은 400
 
 ### GET /api/recurring-rules/due
 이번 달(기본값) 아직 처리하지 않은 규칙 목록. 대시보드의 "이번 달 반복 거래 확인" 이
@@ -2081,6 +2124,46 @@
 - **Body**: `{ as_of_date: 'YYYY-MM-DD', amount: 정수(원), memo? }`
 - **동작**: 보유현금 스냅샷을 추가한다(현재시점 리셋). 과거 거래는 지우지 않는다 — 투영의 출발점만 옮긴다
 - **응답**: 201 `{id, as_of_date, amount}` · 400 형식 오류
+
+## draftImport.js
+
+영수증·명세서·문자에서 읽어 낸 거래 초안 입력(#748). 미리보기 → 확인 → 저장(ADR 0008). 파싱은 클라이언트 쪽 LLM 이
+하고 이 라우트는 구조화된 초안만 받는다. 초안 스키마에 카드번호·승인번호·계좌번호 필드는 없다.
+
+### POST /api/draft-import/preview
+- **Body**: `{ source: 'receipt'|'statement'|'sms'|'other', rows: [{ date, amount, merchant, paymentMethodId?, paymentMethodHint?, categoryId?, installmentMonths?, memo? }] }` (200행까지)
+- **동작**: **DB 를 바꾸지 않는다.** 행마다 검사하고(틀린 행은 `valid:false` + `errors`, 전체를 거부하지 않음), 가맹점·메모에 숫자(또는 `*`)가 12자 이상 이어지고 숫자가 4개 이상이면 그 행을 거부한다. 중복 후보 `duplicateOf` = 같은 금액·날짜 ±1일·같아 보이는 가맹점(`installmentDuplicates.merchantMatches`)의 기존 거래 id. 초안 안 중복은 `duplicateInDraft`. `installmentMonths >= 2` 면 `kind:'installment'`. 분류는 지정 > `merchant_category_map` > 같은 이름 가맹점의 최근 수동 거래 분류 > 없음(저장 시 미분류)
+- **응답**: `{ source, rows:[{idx, valid, errors[], warnings[], kind, normalized:{date,amount,merchant,memo,installmentMonths,paymentMethodId,paymentMethod,categoryId,category,categoryBasis}, duplicateOf[], duplicateInDraft}], preview_token, undoable:true }`
+- **오류**: 400 source·rows 오류
+
+### POST /api/draft-import/commit
+- **Body**: 미리보기와 같은 `source`·`rows` + `include`(저장할 행 번호) + `preview_token`
+- **동작**: 다시 계산한 지문이 같을 때만 쓴다. `include` 에 무효 행·할부 행·없는 번호가 있으면 전부 거부한다(400). 한 트랜잭션·한 요청이라 `action_id` 하나. MCP 브리지 요청이면 actor=mcp 라 실행취소 대상이다(오너 결정 2026-12-11). 결제방식은 일시불
+- **응답**: 201 `{ ok:true, imported, transactionIds[], skipped:[{idx, reason:'invalid'|'installment'|'not_included'}], action_id }`
+- **오류**: 428 `{preview_required:true}` · 409 `{preview_stale:true}` · 400
+
+## merchantCategories.js
+
+미분류 거래를 가맹점 단위로 분류하기(#746). 프리뷰 → 확인 → 실행(ADR 0008). 분류를 고르는 것은
+호출하는 쪽(MCP 로 붙은 AI 또는 사람)이고, 이 라우트는 무엇이 바뀌는지 보여 주고 확인된 그대로만 쓴다.
+미분류 = 대분류가 `미분류` 인 카테고리. 파생 거래(`origin != 'manual'`)는 대상이 아니다.
+
+### GET /api/merchant-categories/uncategorized
+- **Query**: `from`·`to`(YYYY-MM-DD, 포함) · `limit`(1~200, 기본 50)
+- **응답**: `{ merchantCount, transactionCount, total, truncated, withoutMerchant:{count,total}, merchants:[{merchant,count,total,firstDate,lastDate,sampleDates[],mapping:{categoryId,category,source,kakaoCategoryGroup}|null}] }`. 금액 합이 큰 순서. 메모는 싣지 않는다
+- **오류**: 400 날짜 형식
+
+### POST /api/merchant-categories/preview
+- **Body**: `{ assignments: [{ merchant, categoryId, applyTo?: 'uncategorized'|'all_past', remember?: boolean }] }` (200개까지, 가맹점 중복 불가)
+- **동작**: **DB 를 바꾸지 않는다.** `uncategorized` 는 그 가맹점의 미분류 거래만, `all_past` 는 다른 분류로 된 과거 거래까지 대상이다. `merchant_category_map` 에 `source='manual'` 매핑이 있는 가맹점은 `conflicts` 로 빼고 손대지 않는다
+- **응답**: `{ count, amount, affected:[{merchant,categoryId,category,applyTo,count,total,from:[{categoryId,category,count,total}],remember,rememberAction:'insert'|'update'|'none',previousMapping}], conflicts:[{merchant,reason:'manual_mapping',message,mappedCategoryId,mappedCategory,proposedCategoryId}], preview_token, undoable:true }`
+- **오류**: 400 지시 오류(빈 목록, 없는·삭제된·미분류 카테고리, 중복 가맹점, applyTo 값)
+
+### POST /api/merchant-categories/apply
+- **Body**: 프리뷰와 같은 `assignments` + `preview_token`
+- **동작**: 프리뷰를 다시 계산해 지문이 같을 때만 쓴다. 한 트랜잭션·한 요청이라 감사 로그의 `action_id` 하나로 묶이고 실행취소 한 번에 전부 돌아간다. `remember` 는 `merchant_category_map` 에 `source='llm_confirmed'` 로 적는다(manual 은 덮지 않는다)
+- **응답**: `{ ok:true, updated, remembered, skipped:[{merchant,reason}], action_id|null }` (바꾼 것이 없으면 `action_id` 는 null)
+- **오류**: 428 `{preview_required:true}` 토큰 없음 · 409 `{preview_stale:true}` 프리뷰 뒤 대상·매핑이 바뀜 · 400 지시 오류
 
 ## anomalies.js
 

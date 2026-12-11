@@ -4,13 +4,14 @@ const { summarizeBenefit } = require('./benefitSummary');
 const { resolvePeriodText } = require('./period');
 const { scoreCategories, scoreMerchants } = require('./resolve');
 const rec = require('./recommend');
+const budgetLib = require('./budget');
 
 // 툴 정의(ADR 0011).
 //
 // - 응답은 툴마다 필드를 골라 만든다. API 응답을 그대로 넘기지 않는다.
 //   승인번호(approval_number) 같은 필드가 신뢰 경계 밖으로 새지 않게 하려는 것이다.
-// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 지금은 전월실적
-//   제외 토글(#742)과 이상 결제 «정상» 처리(#749)다.
+// - write: true 인 툴은 FT_MCP_WRITE=1 일 때만 목록에 오른다. 쓰기 툴 목록은
+//   test/mcpBridge.test.js B-4 가 고정한다.
 // - 계산만 하는 POST(할부 청구 미리보기)는 쓰기가 아니다. DB 를 바꾸지 않으므로
 //   write: false 로 두고 플래그 없이 허용한다(#743).
 
@@ -113,6 +114,74 @@ function projectSavings(s) {
     maturityDate: s.maturity_date || null,
     expectedPayout: s.expected_payout === null || s.expected_payout === undefined ? null : won(s.expected_payout),
     category: s.category_name || null,
+  };
+}
+
+// 반복 규칙 한 줄(#744). 메모는 싣지 않는다.
+//
+// 월 환산(monthlyEquivalent): monthly 는 금액 ÷ interval, yearly 는 금액 ÷ (12 × interval),
+// daily 는 금액 × 365 ÷ 12 ÷ interval(한 달 평균 30.42일). 원 단위로 반올림한다.
+function monthlyEquivalent(r) {
+  const amount = Number(r.amount) || 0;
+  const interval = Number(r.interval) > 0 ? Number(r.interval) : 1;
+  if (r.freq === 'yearly') return Math.round(amount / (12 * interval));
+  if (r.freq === 'daily') return Math.round((amount * 365) / 12 / interval);
+  return Math.round(amount / interval);
+}
+
+// 반복 규칙 합계는 수입·저축을 지출과 나눈다. 한 숫자로 더하면 월급이 «고정비» 에 섞인다.
+const NOT_SPENDING = ['수입', '저축'];
+
+function splitTotals(rules, amountOf) {
+  const byMajorType = {};
+  for (const r of rules) {
+    const k = r.majorType || '미분류';
+    byMajorType[k] = (byMajorType[k] || 0) + amountOf(r);
+  }
+  const sum = (pred) => rules.filter(pred).reduce((s, r) => s + amountOf(r), 0);
+  return {
+    spending: won(sum((r) => !NOT_SPENDING.includes(r.majorType))),
+    savings: won(sum((r) => r.majorType === '저축')),
+    income: won(sum((r) => r.majorType === '수입')),
+    byMajorType: Object.fromEntries(Object.entries(byMajorType).map(([k, v]) => [k, won(v)])),
+  };
+}
+
+// 이름이 같거나 서로 포함 관계인 규칙. 앱의 후보 제외는 이름이 똑같을 때만 되므로(«영상» vs «영상 구독»)
+// 이미 있는 규칙을 다시 등록하는 이중 계산을 여기서 알린다.
+function compactName(s) {
+  return String(s || '').toLowerCase().replace(/[\s()[\]{}.,·_\-]/g, '');
+}
+
+function similarRulesFor(merchant, rules) {
+  const m = compactName(merchant);
+  if (m.length < 2) return [];
+  return rules
+    .filter((r) => {
+      const n = compactName(r.merchant);
+      return n.length >= 2 && (n.includes(m) || m.includes(n));
+    })
+    .map((r) => ({ ruleId: r.id, merchant: r.merchant, isActive: r.is_active === undefined ? true : r.is_active === 1 }));
+}
+
+function projectRule(r) {
+  return {
+    id: r.id,
+    merchant: r.merchant,
+    amount: won(r.amount),
+    freq: r.freq || 'monthly',
+    interval: r.interval || 1,
+    dayOfMonth: r.day_of_month,
+    monthOfYear: r.month_of_year || null,
+    startsOn: r.starts_on || null,
+    endsOn: r.ends_on || null,
+    isActive: r.is_active === undefined ? true : r.is_active === 1,
+    category: r.category_name || null,
+    categoryId: r.category_id,
+    majorType: r.major_type || null,
+    paymentMethod: r.payment_method_name || null,
+    paymentMethodId: r.payment_method_id || null,
+    monthlyEquivalent: won(monthlyEquivalent(r)),
   };
 }
 
@@ -298,6 +367,47 @@ async function resolveMerchant(client, text) {
 // ── 대화형 카드 추천(#747) ──
 const PAYMENT_STYLES = ['일시불', '할부', '리볼빙'];
 
+// 가맹점 분류 지시(#746). preview 와 apply 가 같은 모양을 받는다.
+const CATEGORIZE_ASSIGNMENTS = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 200,
+  items: {
+    type: 'object',
+    properties: {
+      merchant: { type: 'string', minLength: 1, description: 'ft_list_uncategorized 의 merchant 그대로' },
+      categoryId: { ...ID, description: 'ft_list_categories 의 id(미분류 제외)' },
+      applyTo: { type: 'string', enum: ['uncategorized', 'all_past'], description: '기본 uncategorized' },
+      remember: { type: 'boolean', description: '다음부터 쓸 매핑으로 기억(llm_confirmed)' },
+    },
+    required: ['merchant', 'categoryId'],
+    additionalProperties: false,
+  },
+};
+
+// 영수증·명세서·문자 초안(#748). 카드번호·승인번호·계좌번호 필드는 일부러 없다.
+const DRAFT_SOURCE = { type: 'string', enum: ['receipt', 'statement', 'sms', 'other'] };
+const DRAFT_ROWS = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 200,
+  items: {
+    type: 'object',
+    properties: {
+      date: { ...YMD, description: '결제일' },
+      amount: { type: 'integer', description: '원. 환불은 음수' },
+      merchant: { type: 'string', minLength: 1, maxLength: 100, description: '가맹점 이름만. 카드번호·계좌번호는 넣지 않는다' },
+      paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 id' },
+      paymentMethodHint: { type: 'string', maxLength: 50, description: 'id 를 모를 때 결제수단 이름 일부(예: 카드사 이름)' },
+      categoryId: { ...ID, description: '모르면 비운다 — 같은 가맹점의 지난 분류를 쓰거나 미분류로 저장' },
+      installmentMonths: { type: 'integer', minimum: 1, maximum: 60, description: '2 이상이면 할부(거래로 저장하지 않음)' },
+      memo: { type: 'string', maxLength: 200 },
+    },
+    required: ['date', 'amount', 'merchant'],
+    additionalProperties: false,
+  },
+};
+
 async function estimateRows(client, p) {
   const res = await client.get(`/api/card-strategy/estimate${query({
     amount: p.amount,
@@ -391,6 +501,70 @@ function projectInstallmentDuplicate(c) {
     installmentId: c.installment_id,
     matchedOn: c.matched_on,
     daysApart: c.days_apart,
+  };
+}
+
+// ── 거래·카테고리 쓰기(#741) ──
+// 전부 기존 라우트를 거친다. 파생 거래 잠금·검증은 라우트가 하고, 여기서 다시 하지 않는다.
+// 다만 지운(비활성) 카테고리·결제수단으로 새 거래가 만들어지는 구멍(#677)을 이 경로로
+// 넓히지 않도록, 쓰기 전에 활성 목록에 있는지 확인한다.
+const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
+const UNDO_HINT = '되돌리려면 ft_undo 에 이 actionId 를 넣는다. 화면의 설정 > 변경 이력에서도 되돌릴 수 있다.';
+const UNDOABLE_LIMIT = 20;
+
+async function assertActiveRefs(client, { categoryId, paymentMethodId }) {
+  if (categoryId !== undefined && categoryId !== null) {
+    const cats = (await client.get('/api/categories')) || [];
+    if (!cats.some((c) => c.id === Number(categoryId))) {
+      throw new Error(`카테고리 ${categoryId} 는 없거나 지운 카테고리다. ft_list_categories 로 활성 카테고리를 고른다.`);
+    }
+  }
+  if (paymentMethodId !== undefined && paymentMethodId !== null) {
+    const pms = (await client.get('/api/payment-methods')) || [];
+    if (!pms.some((p) => p.id === Number(paymentMethodId))) {
+      throw new Error(`결제수단 ${paymentMethodId} 는 없거나 지운 결제수단이다. ft_list_payment_methods 로 활성 결제수단을 고른다.`);
+    }
+  }
+}
+
+// 방금 MCP 로 쓴 행의 작업 id. 감사 로그에서 그 표·행의 가장 최근 mcp 기록을 찾는다.
+async function lastActionId(client, table, rowId) {
+  const res = await client.get('/api/audit/log?actor=mcp&limit=50');
+  const hit = ((res && res.data) || []).find((e) => e.table_name === table && Number(e.row_id) === Number(rowId));
+  return hit ? hit.action_id : null;
+}
+
+// 메모·승인번호는 내보내지 않는다(ADR 0011).
+function projectTxForWrite(t) {
+  if (!t) return null;
+  return {
+    id: t.id,
+    date: t.date,
+    amount: won(t.amount),
+    merchant: t.merchant || null,
+    categoryId: t.category_id,
+    category: t.category_name || null,
+    paymentMethodId: t.payment_method_id ?? null,
+    paymentMethod: t.payment_method_name || null,
+    cardProductId: t.card_product_id ?? null,
+    paymentStyle: t.payment_style || null,
+    isOverseas: Boolean(t.is_overseas),
+    origin: t.origin || null,
+  };
+}
+
+function txBody(t) {
+  return {
+    date: t.date,
+    category_id: t.category_id,
+    amount: t.amount,
+    payment_method_id: t.payment_method_id ?? null,
+    card_product_id: t.card_product_id ?? null,
+    payment_style: t.payment_style || '일시불',
+    merchant: t.merchant ?? null,
+    memo: t.memo ?? null,
+    is_overseas: t.is_overseas ? 1 : 0,
   };
 }
 
@@ -613,6 +787,171 @@ const TOOLS = [
     },
   },
   {
+    name: 'ft_recurring_rules',
+    title: '반복 거래 규칙(구독·고정비)',
+    description: '등록된 반복 거래 규칙(월세·구독료 등)과 규칙마다의 월 환산액, 그 합을 돌려준다. 월 환산: monthly 는 금액÷간격, yearly 는 금액÷(12×간격), daily 는 금액×365÷12÷간격. 기본은 켜진 규칙만.',
+    inputSchema: {
+      type: 'object',
+      properties: { includeInactive: { type: 'boolean', description: '꺼 둔 규칙도 포함' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const rows = await client.get(`/api/recurring-rules${args.includeInactive ? '?include_inactive=1' : ''}`);
+      const rules = (rows || []).map(projectRule);
+      const active = rules.filter((r) => r.isActive);
+      return {
+        generatedAt: generatedAt(),
+        rules,
+        activeCount: active.length,
+        activeMonthly: splitTotals(active, (r) => r.monthlyEquivalent.value),
+        note: '월 환산 합은 켜진 규칙만 더한다. spending 은 수입·저축 분류를 뺀 지출 규칙 합이다. 규칙에 없는 반복 결제(카드 자동결제 등)는 빠져 있을 수 있다 — ft_recurring_suggestions 로 찾는다.',
+      };
+    },
+  },
+  {
+    name: 'ft_recurring_due',
+    title: '이번 달 처리 안 된 반복 거래',
+    description: '그 달(기본 이번 달)에 아직 확인·건너뛰기를 하지 않은 켜진 반복 규칙 목록.',
+    inputSchema: {
+      type: 'object',
+      properties: { month: { ...YM, description: 'YYYY-MM. 없으면 이번 달' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const [res, cats] = await Promise.all([
+        client.get(`/api/recurring-rules/due${query({ month: args.month })}`),
+        client.get('/api/categories'),
+      ]);
+      const majorOf = new Map((cats || []).map((c) => [c.id, c.major_type]));
+      const rules = (res.data || []).map((r) => projectRule({ ...r, major_type: majorOf.get(r.category_id) }));
+      return { month: res.month, rules, totals: splitTotals(rules, (r) => r.amount.value) };
+    },
+  },
+  {
+    name: 'ft_recurring_suggestions',
+    title: '반복 거래 후보',
+    description: '서로 다른 3개월 이상 반복된 가맹점을 반복 규칙 후보로 돌려준다(이미 규칙이 있거나 거절한 가맹점 제외). amountVaries·dayVaries 가 true 인 후보는 금액·날짜가 흔들려 규칙 등록을 권하지 않는다. 후보를 자동으로 전부 등록하지 말고 사용자에게 하나씩 확인받는다.',
+    inputSchema: {
+      type: 'object',
+      properties: { months: { type: 'integer', minimum: 1, maximum: 60, description: '살펴볼 기간(개월), 기본 12' } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const [res, existing] = await Promise.all([
+        client.get(`/api/recurring-rules/suggestions${query({ months: args.months })}`),
+        client.get('/api/recurring-rules?include_inactive=1'),
+      ]);
+      return {
+        scannedFrom: res.scanned_from,
+        candidates: (res.data || []).map((c) => ({
+          merchant: c.merchant,
+          occurrences: c.occurrences,
+          months: c.months,
+          firstSeen: c.first_seen,
+          lastSeen: c.last_seen,
+          amount: won(c.amount),
+          amountMin: won(c.amount_min),
+          amountMax: won(c.amount_max),
+          dayOfMonth: c.day_of_month,
+          categoryId: c.category_id,
+          paymentMethodId: c.payment_method_id,
+          paymentStyle: c.payment_style,
+          amountVaries: c.amount_varies,
+          dayVaries: c.day_varies,
+          similarRules: similarRulesFor(c.merchant, existing || []),
+        })).map((c) => ({ ...c, recommended: !c.amountVaries && !c.dayVaries && c.similarRules.length === 0 })),
+        note: '반복 규칙은 고정 금액을 전제한다. 금액이 달마다 다른 항목(통신비 등)은 규칙으로 등록하면 실제와 어긋난다. similarRules 가 있으면 이름이 비슷한 규칙이 이미 있다 — 같은 지출이면 등록하지 않는다(이중 계산).',
+      };
+    },
+  },
+  {
+    name: 'ft_accept_recurring_suggestion',
+    title: '반복 거래 규칙 등록',
+    description: '반복 규칙을 만든다. dryRun 이 기본 true 라 먼저 «이 규칙이 따라잡기로 만들 과거 거래 수·기간» 만 돌려준다 — 시작일이 과거면 그 사이 거래가 한꺼번에 생기기 때문이다. 그 결과를 사용자에게 보여 주고 확인을 받은 뒤 dryRun=false 로 다시 부른다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        merchant: { type: 'string', minLength: 1 },
+        amount: { type: 'integer', minimum: 1 },
+        dayOfMonth: { type: 'integer', minimum: 1, maximum: 31 },
+        categoryId: { ...ID },
+        paymentMethodId: { ...ID },
+        startsOn: { ...YMD, description: '첫 발생 기준일. 과거면 그 사이 거래가 생긴다' },
+        dryRun: { type: 'boolean', description: '기본 true' },
+      },
+      required: ['merchant', 'amount', 'dayOfMonth', 'categoryId', 'startsOn'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const body = {
+        merchant: args.merchant,
+        amount: args.amount,
+        day_of_month: args.dayOfMonth,
+        category_id: args.categoryId,
+        payment_method_id: args.paymentMethodId ?? null,
+        freq: 'monthly',
+        interval: 1,
+        starts_on: args.startsOn,
+      };
+      const [preview, existing] = await Promise.all([
+        client.post('/api/recurring-rules/preview', body),
+        client.get('/api/recurring-rules?include_inactive=1'),
+      ]);
+      const similarRules = similarRulesFor(args.merchant, existing || []);
+      const willCreate = {
+        count: preview.count,
+        total: won(preview.totalAmount),
+        from: preview.from,
+        to: preview.to,
+        dates: preview.dates,
+      };
+      if (args.dryRun !== false) {
+        return {
+          dryRun: true,
+          willCreate,
+          similarRules,
+          next: similarRules.length
+            ? '이름이 비슷한 규칙이 이미 있다. 같은 지출인지 사용자에게 먼저 묻고, 다르다고 하면 dryRun=false 로 다시 부른다.'
+            : '사용자가 확인하면 같은 값에 dryRun=false 로 다시 부른다.',
+        };
+      }
+      const created = await client.post('/api/recurring-rules', body);
+      return {
+        dryRun: false,
+        ruleId: created.id,
+        willCreate,
+        note: willCreate.count > 0
+          ? '과거 회차 거래는 앱의 다음 따라잡기(앱 시작 또는 반복 거래 화면)에서 만들어진다.'
+          : '과거 회차는 없다. 다음 발생일부터 만들어진다.',
+      };
+    },
+  },
+  {
+    name: 'ft_dismiss_recurring_suggestion',
+    title: '반복 거래 후보 거절',
+    description: '이 가맹점은 반복이 아니라고 기록한다. 이후 후보에 다시 나오지 않는다(화면에서 되돌릴 수 있다).',
+    inputSchema: {
+      type: 'object',
+      properties: { merchant: { type: 'string', minLength: 1 } },
+      required: ['merchant'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      await client.post('/api/recurring-rules/suggestions/dismiss', { merchant: args.merchant });
+      return { merchant: args.merchant, dismissed: true };
+    },
+  },
+  {
     name: 'ft_search_transactions',
     title: '거래 검색',
     description: `거래를 기간·카테고리·가맹점·금액·결제수단으로 찾는다. 최신순, 한 번에 최대 ${SEARCH_LIMIT_MAX}건. truncated 가 true 면 더 있다(offset 으로 다음 쪽). 합계가 필요하면 집계 툴을 쓴다 — 목록을 직접 더하지 않는다.`,
@@ -642,6 +981,77 @@ const TOOLS = [
         offset,
         truncated: offset + items.length < total,
         items,
+      };
+    },
+  },
+  {
+    name: 'ft_import_draft_preview',
+    title: '영수증·명세서·문자 초안 미리보기',
+    description: '영수증·카드 명세서·승인 문자에서 읽은 거래 초안을 검사한다. 데이터는 바꾸지 않는다. 행마다 오류, 기존 거래와의 중복 후보(duplicateOf: 같은 금액·날짜 ±1일·같아 보이는 가맹점), 초안 안 중복(duplicateInDraft), 할부 여부(kind), 결제수단·분류 추정을 돌려준다. 카드번호·승인번호·계좌번호는 보내지 않는다 — 가맹점·메모에 12자리 이상 숫자(마스킹 포함)가 있으면 그 행은 거부된다. 결과를 사용자에게 보여 주고 저장할 행을 고르게 한다.',
+    inputSchema: {
+      type: 'object',
+      properties: { source: DRAFT_SOURCE, rows: DRAFT_ROWS },
+      required: ['source', 'rows'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.post('/api/draft-import/preview', { source: args.source, rows: args.rows });
+      const rows = res.rows.map((r) => ({
+        idx: r.idx,
+        valid: r.valid,
+        errors: r.errors,
+        warnings: r.warnings,
+        kind: r.kind,
+        date: r.normalized.date,
+        amount: won(r.normalized.amount),
+        merchant: r.normalized.merchant,
+        installmentMonths: r.normalized.installmentMonths,
+        paymentMethod: r.normalized.paymentMethod,
+        paymentMethodId: r.normalized.paymentMethodId,
+        category: r.normalized.category,
+        categoryId: r.normalized.categoryId,
+        categoryBasis: r.normalized.categoryBasis,
+        duplicateOf: r.duplicateOf,
+        duplicateInDraft: r.duplicateInDraft,
+      }));
+      return {
+        source: res.source,
+        rows,
+        saveable: rows.filter((r) => r.valid && r.kind === 'transaction').map((r) => r.idx),
+        installments: rows.filter((r) => r.valid && r.kind === 'installment').map((r) => r.idx),
+        previewToken: res.preview_token,
+        next: '사용자가 저장할 행을 고르면 같은 source·rows 와 previewToken, include(행 번호)로 ft_import_draft_commit 을 부른다(쓰기 허용 시). 중복 후보는 기본으로 빼고 사용자에게 묻는다. 할부 행은 저장되지 않으니 앱의 할부 화면에서 등록하라고 안내한다.',
+      };
+    },
+  },
+  {
+    name: 'ft_import_draft_commit',
+    title: '초안 저장',
+    description: 'ft_import_draft_preview 로 본 초안 중 include 에 적은 행만 거래로 저장한다. 사용자가 고른 뒤에만 부른다. 미리보기와 같은 source·rows·previewToken 이 필요하다. 오류 행·할부 행을 고르면 전부 거부된다. 한 번의 저장은 작업 하나라 실행취소 한 번에 전부 돌아간다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source: DRAFT_SOURCE,
+        rows: DRAFT_ROWS,
+        include: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 0 } },
+        previewToken: { type: 'string', minLength: 1 },
+      },
+      required: ['source', 'rows', 'include', 'previewToken'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const res = await client.post('/api/draft-import/commit', {
+        source: args.source, rows: args.rows, include: args.include, preview_token: args.previewToken,
+      });
+      return {
+        imported: res.imported,
+        transactionIds: res.transactionIds,
+        skipped: res.skipped,
+        actionId: res.action_id,
       };
     },
   },
@@ -776,6 +1186,68 @@ const TOOLS = [
           spent: won(r.spent),
           ratio: r.monthly_budget ? round2(r.spent / r.monthly_budget) : null,
         })),
+      };
+    },
+  },
+  {
+    name: 'ft_budget_status',
+    title: '예산 점검(월말 추정 포함)',
+    description: '예산이 있는 카테고리마다 사용액·비율·판정(normal/caution/over, 화면과 같은 규칙: 80% 이상 caution, 100% 초과 over)과 월말 추정을 돌려준다. 월말 추정은 이미 정해진 지출(할부 회차·반복거래 예정분)과 지금 속도의 추세 추정을 나눠 싣는다. 푸시 알림이 아니다 — 물었을 때 답하는 점검이다. onlyAtRisk 면 주의·초과(지금 또는 추정)만.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        month: { ...YM, description: 'YYYY-MM. 없으면 이번 달' },
+        onlyAtRisk: { type: 'boolean', description: '주의·초과(지금, 정해진 지출 포함, 월말 추정 중 하나라도)만' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/transactions/summary/budget-projection${query({ month: args.month })}`);
+      const budgetStatus = await budgetLib.loadBudgetStatus();
+      const meta = { state: res.state, daysInMonth: res.daysInMonth, elapsedDays: res.elapsedDays };
+      let rows = ((res && res.data) || []).map((r) => budgetLib.projectCategory(r, meta, budgetStatus));
+      if (args.onlyAtRisk) rows = rows.filter(budgetLib.atRisk);
+      const w = (n) => (n === null || n === undefined ? null : won(n));
+      return {
+        month: res.month,
+        today: res.today,
+        monthState: res.state,
+        daysInMonth: res.daysInMonth,
+        remainingDays: Math.max(0, res.daysInMonth - res.elapsedDays),
+        generatedAt: generatedAt(),
+        basis: BUDGET_BASIS,
+        categories: rows.map((c) => ({
+          categoryId: c.categoryId,
+          category: c.category,
+          majorType: c.majorType,
+          budget: won(c.budget),
+          spent: won(c.spent),
+          ratio: c.ratio,
+          level: c.level,
+          remaining: won(c.remaining),
+          over: won(c.over),
+          projection: {
+            spentToDate: won(c.projection.spentToDate),
+            scheduledAhead: {
+              recordedAhead: won(c.projection.scheduledAhead.recordedAhead),
+              recurring: won(c.projection.scheduledAhead.recurring),
+            },
+            trendAhead: w(c.projection.trendAhead),
+            projectedMonthEnd: w(c.projection.projectedMonthEnd),
+            projectedLevel: c.projection.projectedLevel,
+            committedLevel: c.projection.committedLevel,
+          },
+          dailyAllowanceLeft: w(c.dailyAllowanceLeft),
+        })),
+        assumptions: [
+          '판정 규칙은 화면과 같다: 80% 미만 normal, 80% 이상 100% 이하 caution, 100% 초과 over.',
+          '예산 사용액(spent)은 그 분류에 그 달 날짜로 기록된 거래 전부다(대시보드와 같은 기준). 할부 회차는 항상 «할부회차금»(부채상환) 분류에 잡히므로, 할부로 산 물건의 원래 분류(식비 등) 예산에는 들어가지 않는다.',
+          'scheduledAhead.recordedAhead 는 오늘 뒤 날짜로 이미 기록된 거래다. 추세(trendAhead)는 오늘까지 직접 입력·임포트한 지출의 하루 평균 × 남은 날이다. 할부·반복 거래는 추세에 넣지 않는다.',
+          '반복거래 예정분은 앱에 등록된 활성 규칙 기준이다.',
+          '이번 달이 아니면 추세는 없다(지난달은 0, 다음 달은 모름).',
+        ],
       };
     },
   },
@@ -1220,6 +1692,294 @@ const TOOLS = [
       }
       const res = await client.del(`/api/card-strategy/exclusions/${id}`);
       return { transactionId: id, excluded: false, wasExcluded: Boolean(res && res.restored) };
+    },
+  },
+  {
+    name: 'ft_create_transaction',
+    title: '거래 추가',
+    description: '거래 한 건을 직접 입력 거래(manual)로 추가한다. 카테고리·결제수단은 활성인 것만 받는다. 할부 원본·부채·반복규칙은 만들지 않는다. 감사 로그에 mcp 로 남고 actionId 로 되돌릴 수 있다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        date: { ...YMD, description: '거래일' },
+        amount: { type: 'integer', minimum: 1, description: '금액(원)' },
+        merchant: { type: 'string', maxLength: 200, description: '가맹점' },
+        categoryId: { ...ID, description: 'ft_list_categories 의 활성 카테고리 id' },
+        paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 활성 결제수단 id' },
+        cardProductId: { ...ID, description: '그 결제수단의 카드 상품 id' },
+        paymentStyle: { type: 'string', enum: ['일시불', '할부', '리볼빙'] },
+        isOverseas: { type: 'boolean', description: '해외결제' },
+        memo: { type: 'string', maxLength: 500, description: '메모. 응답에는 다시 싣지 않는다' },
+      },
+      required: ['date', 'amount', 'categoryId'],
+      additionalProperties: false,
+    },
+    annotations: WRITE,
+    write: true,
+    async handler(client, args) {
+      await assertActiveRefs(client, args);
+      const res = await client.post('/api/transactions', {
+        date: args.date,
+        amount: args.amount,
+        merchant: args.merchant ?? null,
+        category_id: args.categoryId,
+        payment_method_id: args.paymentMethodId ?? null,
+        card_product_id: args.cardProductId ?? null,
+        payment_style: args.paymentStyle || '일시불',
+        is_overseas: args.isOverseas ? 1 : 0,
+        memo: args.memo ?? null,
+      });
+      const id = res && res.id;
+      const created = await client.get(`/api/transactions/${id}`);
+      return { id, actionId: await lastActionId(client, 'transactions', id), transaction: projectTxForWrite(created), undo: UNDO_HINT };
+    },
+  },
+  {
+    name: 'ft_update_transaction',
+    title: '거래 고치기',
+    description: '거래 한 건의 필드를 바꾼다. 준 필드만 바뀌고 나머지(메모 포함)는 그대로다. 할부·리볼빙·반복 원본에서 만들어진 파생 거래는 앱이 거부하고, 그 거부 문장을 그대로 돌려준다. before/after 와 actionId 를 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { ...ID, description: '거래 id(ft_search_transactions)' },
+        date: { ...YMD, description: '거래일' },
+        amount: { type: 'integer', minimum: 1, description: '금액(원)' },
+        merchant: { type: 'string', maxLength: 200, description: '가맹점' },
+        categoryId: { ...ID, description: 'ft_list_categories 의 활성 카테고리 id' },
+        paymentMethodId: { ...ID, description: 'ft_list_payment_methods 의 활성 결제수단 id' },
+        cardProductId: { ...ID, description: '그 결제수단의 카드 상품 id' },
+        paymentStyle: { type: 'string', enum: ['일시불', '할부', '리볼빙'] },
+        isOverseas: { type: 'boolean', description: '해외결제' },
+        memo: { type: 'string', maxLength: 500, description: '새 메모. 빈 문자열이면 지운다. 응답에는 싣지 않는다' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: { ...WRITE, idempotentHint: true },
+    write: true,
+    async handler(client, args) {
+      const before = await client.get(`/api/transactions/${Number(args.id)}`);
+      await assertActiveRefs(client, args);
+      const body = txBody(before);
+      const map = {
+        date: 'date', amount: 'amount', merchant: 'merchant', categoryId: 'category_id',
+        paymentMethodId: 'payment_method_id', cardProductId: 'card_product_id', paymentStyle: 'payment_style', memo: 'memo',
+      };
+      for (const [k, col] of Object.entries(map)) if (args[k] !== undefined) body[col] = args[k];
+      if (args.isOverseas !== undefined) body.is_overseas = args.isOverseas ? 1 : 0;
+      // 결제수단을 바꾸면 카드 상품도 다시 정해야 한다(라우트와 같은 규칙). 안 주면 비운다.
+      if (args.paymentMethodId !== undefined && args.cardProductId === undefined
+        && Number(args.paymentMethodId) !== Number(before.payment_method_id)) body.card_product_id = null;
+      await client.put(`/api/transactions/${Number(args.id)}`, body);
+      const after = await client.get(`/api/transactions/${Number(args.id)}`);
+      return {
+        id: Number(args.id),
+        before: projectTxForWrite(before),
+        after: projectTxForWrite(after),
+        memoChanged: args.memo !== undefined,
+        actionId: await lastActionId(client, 'transactions', args.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_delete_transaction',
+    title: '거래 지우기',
+    description: '거래 한 건을 지운다. 파생 거래(할부·리볼빙 등)는 앱이 거부한다 — 원본을 고쳐야 한다. 지우기 전에 사용자에게 어느 거래인지 확인받는다. 지운 것은 actionId 로 되돌릴 수 있다. 여러 건·전체 삭제 툴은 없다.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { ...ID, description: '거래 id' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    annotations: DESTRUCTIVE,
+    write: true,
+    async handler(client, args) {
+      const before = await client.get(`/api/transactions/${Number(args.id)}`);
+      await client.del(`/api/transactions/${Number(args.id)}`);
+      return {
+        deleted: true,
+        transaction: projectTxForWrite(before),
+        actionId: await lastActionId(client, 'transactions', args.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_set_category_budget',
+    title: '카테고리 월 예산 바꾸기',
+    description: '활성 카테고리 하나의 월 예산을 바꾼다. 0 이면 예산 없음. 이름·대분류는 그대로다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        categoryId: { ...ID, description: 'ft_list_categories 의 id' },
+        monthlyBudget: { type: 'integer', minimum: 0, description: '월 예산(원)' },
+      },
+      required: ['categoryId', 'monthlyBudget'],
+      additionalProperties: false,
+    },
+    annotations: { ...WRITE, idempotentHint: true },
+    write: true,
+    async handler(client, args) {
+      const cats = (await client.get('/api/categories')) || [];
+      const c = cats.find((x) => x.id === Number(args.categoryId));
+      if (!c) throw new Error(`카테고리 ${args.categoryId} 는 없거나 지운 카테고리다.`);
+      await client.put(`/api/categories/${c.id}`, {
+        major_type: c.major_type, name: c.name, monthly_budget: args.monthlyBudget, is_active: c.is_active,
+      });
+      return {
+        categoryId: c.id,
+        category: c.name,
+        before: won(c.monthly_budget),
+        after: won(args.monthlyBudget),
+        actionId: await lastActionId(client, 'categories', c.id),
+        undo: UNDO_HINT,
+      };
+    },
+  },
+  {
+    name: 'ft_list_undoable',
+    title: 'AI 가 한 변경 목록(되돌리기 후보)',
+    description: `MCP 로 한 변경 가운데 아직 되돌리지 않은 것을 최근 순으로 돌려준다(최대 ${UNDOABLE_LIMIT}개 작업). 작업마다 actionId, 시각, 바뀐 표와 건수. 값(변경 전후 내용)은 싣지 않는다.`,
+    inputSchema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', minimum: 1, maximum: UNDOABLE_LIMIT } },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get('/api/audit/log?actor=mcp&limit=200');
+      const groups = new Map();
+      for (const e of (res && res.data) || []) {
+        if (e.undone_at) continue;
+        const g = groups.get(e.action_id) || { actionId: e.action_id, ts: e.ts, ops: new Set(), tables: new Set(), rows: 0 };
+        g.ops.add(e.op);
+        g.tables.add(e.table_name);
+        g.rows += 1;
+        groups.set(e.action_id, g);
+      }
+      const limit = Math.min(args.limit || 10, UNDOABLE_LIMIT);
+      return {
+        actions: [...groups.values()].slice(0, limit).map((g) => ({
+          actionId: g.actionId, ts: g.ts, ops: [...g.ops], tables: [...g.tables], affectedRows: g.rows,
+        })),
+        note: '되돌리기는 그 뒤에 같은 행이 또 바뀌었으면 거부된다. 사람이 한 변경은 여기 없다(화면에서 되돌린다).',
+      };
+    },
+  },
+  {
+    name: 'ft_undo',
+    title: 'AI 가 한 변경 되돌리기',
+    description: 'MCP 로 한 작업 하나(actionId)를 되돌린다. 사람이 화면에서 한 작업은 되돌리지 않는다. 그 사이에 값이 또 바뀌었으면 앱이 거부하고 이유를 돌려준다.',
+    inputSchema: {
+      type: 'object',
+      properties: { actionId: { type: 'string', minLength: 1, description: '쓰기 툴 응답이나 ft_list_undoable 의 actionId' } },
+      required: ['actionId'],
+      additionalProperties: false,
+    },
+    annotations: DESTRUCTIVE,
+    write: true,
+    async handler(client, args) {
+      const res = await client.get('/api/audit/log?actor=all&limit=200');
+      const rows = ((res && res.data) || []).filter((e) => e.action_id === args.actionId);
+      if (!rows.length) throw new Error('그 actionId 를 최근 변경 이력에서 찾지 못했다. ft_list_undoable 로 확인한다.');
+      if (rows.some((e) => e.actor !== 'mcp')) throw new Error('사람이 한 작업이라 MCP 로 되돌리지 않는다. 화면의 설정 > 변경 이력에서 되돌린다.');
+      const r = await client.post('/api/audit/undo', { action_id: args.actionId });
+      return { undone: true, actionId: args.actionId, reverted: r && r.reverted };
+    },
+  },
+  {
+    name: 'ft_list_uncategorized',
+    title: '미분류 거래(가맹점별)',
+    description: '분류가 «미분류» 인 거래를 가맹점별로 묶어 건수·합계·최근 날짜와 저장된 매핑을 돌려준다. 금액 합이 큰 순서. 가맹점마다 알맞은 카테고리를 골라 ft_categorize_preview 로 넘긴다. 카테고리 id 는 ft_list_categories 에서 고른다. 할부 회차 같은 파생 거래는 대상이 아니다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { ...YMD, description: '시작일(포함)' },
+        to: { ...YMD, description: '끝일(포함)' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '가맹점 수, 기본 50' },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args = {}) {
+      const res = await client.get(`/api/merchant-categories/uncategorized${query({ from: args.from, to: args.to, limit: args.limit })}`);
+      return {
+        generatedAt: generatedAt(),
+        merchantCount: res.merchantCount,
+        transactionCount: res.transactionCount,
+        total: won(res.total),
+        truncated: res.truncated,
+        withoutMerchant: { count: res.withoutMerchant.count, total: won(res.withoutMerchant.total) },
+        merchants: res.merchants.map((m) => ({
+          merchant: m.merchant,
+          count: m.count,
+          total: won(m.total),
+          firstDate: m.firstDate,
+          lastDate: m.lastDate,
+          sampleDates: m.sampleDates,
+          mapping: m.mapping,
+        })),
+        note: 'mapping.source 가 manual 인 가맹점은 사용자가 직접 정한 분류라 바꾸지 않는다. 가맹점 이름만으로 분류가 애매하면 추측하지 말고 사용자에게 묻는다.',
+      };
+    },
+  },
+  {
+    name: 'ft_categorize_preview',
+    title: '가맹점 분류 미리보기',
+    description: '«이 가맹점의 거래를 이 카테고리로» 지시 목록을 받아 무엇이 몇 건 바뀌는지 계산한다. 데이터는 바꾸지 않는다. applyTo=uncategorized(기본)는 미분류 거래만, all_past 는 다른 분류로 된 그 가맹점의 과거 거래까지. remember=true 면 다음부터 쓸 매핑으로도 기억한다. 사용자가 직접 정한 매핑이 있는 가맹점은 conflicts 로 나오고 건너뛴다. 결과를 사용자에게 보여 주고 확인을 받은 뒤 같은 assignments 와 previewToken 으로 ft_categorize_apply 를 부른다.',
+    inputSchema: {
+      type: 'object',
+      properties: { assignments: CATEGORIZE_ASSIGNMENTS },
+      required: ['assignments'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY,
+    write: false,
+    async handler(client, args) {
+      const res = await client.post('/api/merchant-categories/preview', { assignments: args.assignments });
+      return {
+        count: res.count,
+        amount: won(res.amount),
+        affected: res.affected.map((a) => ({
+          ...a,
+          total: won(a.total),
+          from: a.from.map((f) => ({ ...f, total: won(f.total) })),
+        })),
+        conflicts: res.conflicts,
+        previewToken: res.preview_token,
+        next: '사용자가 확인하면 같은 assignments 와 previewToken 으로 ft_categorize_apply 를 부른다(쓰기 허용 시). 그 사이 데이터가 바뀌면 거부되니 다시 미리본다.',
+      };
+    },
+  },
+  {
+    name: 'ft_categorize_apply',
+    title: '가맹점 분류 적용',
+    description: 'ft_categorize_preview 로 본 그대로 분류를 바꾼다. 사용자가 미리보기를 확인한 뒤에만 부른다. 미리보기와 같은 assignments 와 previewToken 이 필요하고, 그 사이 대상이 바뀌었으면 거부된다. 한 번의 적용은 작업 하나라 실행취소 한 번(ft_undo 또는 화면의 되돌리기)에 전부 돌아간다.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        assignments: CATEGORIZE_ASSIGNMENTS,
+        previewToken: { type: 'string', minLength: 1 },
+      },
+      required: ['assignments', 'previewToken'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    write: true,
+    async handler(client, args) {
+      const res = await client.post('/api/merchant-categories/apply', {
+        assignments: args.assignments, preview_token: args.previewToken,
+      });
+      return {
+        updated: res.updated,
+        remembered: res.remembered,
+        skipped: res.skipped,
+        actionId: res.action_id,
+        undo: res.action_id ? '되돌리려면 화면의 되돌리기 또는 이 actionId 로 실행취소한다.' : null,
+      };
     },
   },
   {
