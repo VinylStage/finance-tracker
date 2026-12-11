@@ -145,6 +145,9 @@ export default function Settings() {
           <Anchor id="tx-backup">
             <TransactionsBackupSection />
           </Anchor>
+          <Anchor id="banksalad-import">
+            <BanksaladImportSection />
+          </Anchor>
           <Anchor id="card-import">
             <CardImportSection />
           </Anchor>
@@ -181,6 +184,7 @@ export const SETTINGS_SECTIONS = [
   { id: 'export', label: '데이터 내보내기' },
   { id: 'settings-backup', label: '설정 백업 / 복원' },
   { id: 'tx-backup', label: '거래내역 백업 / 복원' },
+  { id: 'banksalad-import', label: '뱅크샐러드 가져오기' },
   { id: 'card-import', label: '카드사 엑셀 임포트' },
   { id: 'csv-import', label: '신한카드 CSV 임포트' },
   { id: 'danger', label: '위험 구역' },
@@ -1095,6 +1099,114 @@ function TransactionsBackupSection() {
               className="btn-danger text-sm px-4 py-2 rounded-control transition-colors"
             >
               덮어쓰기
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// 뱅크샐러드 「가계부 내역」 엑셀(#816). 카드사 파일과 달리 결제수단이 여럿 섞여
+// 있어 결제수단별로 신규·건너뜀을 보여 준다. 건너뜀 사유를 숨기면 할부·환불이
+// 왜 빠졌는지 알 수 없다.
+const BANKSALAD_SKIP_LABELS = {
+  before_cutoff: '이미 있는 기간',
+  refund_pair: '결제·환불 짝',
+  installment: '등록된 할부',
+  recurring: '반복 거래',
+  duplicate: '중복',
+};
+
+function won(n) {
+  return (n || 0).toLocaleString('ko-KR');
+}
+
+function BanksaladImportSection() {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [message, setMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const send = (f, isPreview) => {
+    const fd = new FormData();
+    fd.append('file', f);
+    return api.raw(`/api/banksalad-import${isPreview ? '?preview=true' : ''}`, { method: 'POST', body: fd });
+  };
+
+  const handleFile = async (e) => {
+    const selected = e.target.files?.[0];
+    if (!selected) return;
+    setFile(selected);
+    setPreview(null);
+    setMessage('');
+    setLoading(true);
+    try {
+      setPreview(await send(selected, true));
+    } catch (err) {
+      setMessage('오류: ' + err.message);
+    } finally {
+      setLoading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleImport = async () => {
+    if (!file) return;
+    setLoading(true);
+    setMessage('');
+    try {
+      const data = await send(file, false);
+      setMessage(`${won(data.imported)}건 가져오기 완료`);
+      setPreview(null);
+      setFile(null);
+    } catch (err) {
+      setMessage('오류: ' + err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const total = preview?.totals?.new || 0;
+
+  return (
+    <div className="bg-surface shadow-card rounded-card border border-line p-5 space-y-4">
+      <h2 className="text-sm font-semibold text-body">뱅크샐러드 가져오기</h2>
+      <p className="text-xs text-caption">뱅크샐러드에서 내보낸 가계부 엑셀의 카드 지출을 넣습니다. 결제수단마다 앱에 마지막으로 입력된 날 이후만 들어가고, 등록된 할부·반복 거래·중복은 건너뜁니다. 새 할부는 구매일에 전체 금액으로 들어오므로 카드사 청구서를 보고 할부로 등록해 주세요.</p>
+      <div className="flex flex-wrap gap-3 items-center">
+        <label className="cursor-pointer bg-brand-tint hover:bg-brand-tint border border-brand-tint text-brand-text text-sm px-4 py-2 rounded-control transition-colors">
+          뱅크샐러드 파일 선택
+          <input type="file" accept=".xlsx,.xls" className="hidden" onChange={handleFile} disabled={loading} />
+        </label>
+        {loading && <span className="text-xs text-caption">처리 중…</span>}
+        {message && <span className="text-xs text-caption">{message}</span>}
+      </div>
+      {preview && (
+        <div className="mt-2 space-y-3">
+          <div className="text-xs bg-surface-page border border-line rounded-control px-4 py-3 space-y-1.5">
+            <div className="font-medium text-body">
+              지출 {won(preview.expenseRows)}건 중 신규 {won(total)}건 · 합계 {won(preview.totals?.newAmount)}원 · 분류됨 {won(preview.totals?.categorized)}건
+            </div>
+            {preview.methods.map((m) => (
+              <div key={m.method} className="text-body break-all">
+                <span className="font-medium">{m.method}</span>
+                {` → ${m.paymentMethod} · 신규 ${won(m.new)}건 ${won(m.newAmount)}원`}
+                {m.cutoff && ` · ${m.cutoff} 이후`}
+                {Object.entries(m.skipped).filter(([, n]) => n > 0).map(([k, n]) => ` · ${BANKSALAD_SKIP_LABELS[k]} ${won(n)}`).join('')}
+              </div>
+            ))}
+            {preview.unmapped.length > 0 && (
+              <div className="text-caption">
+                넣지 않는 결제수단: {preview.unmapped.map((u) => `${u.method}(${won(u.rows)}건)`).join(', ')}
+              </div>
+            )}
+          </div>
+          <div className="flex gap-2">
+            <button onClick={handleImport} disabled={loading || total === 0} className="btn-primary text-sm px-4 py-2 rounded-control transition-colors disabled:opacity-50">
+              신규 {won(total)}건 가져오기
+            </button>
+            <button onClick={() => { setPreview(null); setFile(null); }} className="text-caption hover:text-body text-sm px-4 py-2 rounded-control border border-line hover:bg-surface-page transition-colors">
+              취소
             </button>
           </div>
         </div>
