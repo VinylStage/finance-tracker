@@ -32,11 +32,12 @@ CSS 에서 사라진다.
 
 <!-- inventory:start -->
 
-### 백엔드 라우트 (28개 파일 / API 마운트 28개)
+### 백엔드 라우트 (29개 파일 / API 마운트 29개)
 
 | 마운트 | 파일 |
 |---|---|
 | `/api/advisor` | `advisor.js` |
+| `/api/anomalies` | `anomalies.js` |
 | `/api/audit` | `audit.js` |
 | `/api/banksalad-import` | `banksaladImport.js` |
 | `/api/card-benefits` | `cardBenefits.js` |
@@ -65,9 +66,9 @@ CSS 에서 사라진다.
 | `/api/stocks` | `stocks.js` |
 | `/api/transactions` | `transactions.js` |
 
-### 서비스 (30개)
+### 서비스 (31개)
 
-`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
+`anomalyDetect.js` · `auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
 
 ### 프론트엔드 페이지 (13개)
 
@@ -77,9 +78,9 @@ CSS 에서 사라진다.
 
 `AdvisorHeadroomCard` · `AdvisorNetWorthTable` · `AdvisorProjectionChart` · `AnchorNav` · `BottomTabBar` · `CardBenefitCapsFields` · `CardBenefitConditionFields` · `CardBenefitSection` · `CardEstimateHint` · `CardInventorySection` · `CardOverseasSection` · `CardPolicySection` · `CardProductSection` · `CardRemapSection` · `CardTierSection` · `CashFlowBars` · `CashFlowSankey` · `CatchupNotice` · `CategoryBadge` · `CategorySpendSection` · `CommandPalette` · `ConfirmProvider` · `CsvInvalidRows` · `DataIntegritySection` · `DebtInterestProjection` · `DebtRateHistory` · `DerivedBadge` · `DerivedTransactions` · `DuplicateCandidates` · `EmptyState` · `ErrorBoundary` · `HeatmapCardPicker` · `HeatmapPeriodPicker` · `Icon` · `InstallmentBillingHint` · `InstallmentMonthsPicker` · `InstallmentRegenerate` · `LoadError` · `Modal` · `MonthCalendarGrid` · `PeriodFilter` · `ReactivateRuleDialog` · `RetentionNotice` · `SavingsGoalBar` · `SpendHeatmap` · `ThresholdExclusionSection` · `TransactionCalendar` · `TransactionForm` · `TransactionList` · `TrustPanel` · `UndoSnackbar` · `WelcomeFlow` · `WelcomeGate` · `YearHeatmap`
 
-### 마이그레이션 (35개)
+### 마이그레이션 (36개)
 
-최신: `035-cash-anchors`
+최신: `036-anomaly-dismissals`
 
 
 <!-- inventory:end -->
@@ -219,6 +220,7 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 쓰기 툴: `ft_toggle_threshold_exclusion`(#742), 거래 추가·고치기·지우기와 카테고리 월 예산, `ft_undo`(#741).
   전부 기존 라우트를 거친다. 파생 거래 잠금은 라우트가 하고 브리지는 거부 문장을 그대로 돌려준다. 지운 카테고리·결제수단(#677)은
   브리지가 활성 목록으로 먼저 거른다. 전체 삭제·임포트 라우트는 툴로 열지 않는다(테스트로 잠금). `ft_undo` 는 actor 가 mcp 인 작업만 되돌린다
+- 이상 결제 «정상» 처리 `ft_dismiss_anomaly`(#749)도 쓰기 툴이다. 전체 목록은 `test/mcpBridge.test.js` B-4 가 고정한다
 - 자연어 해석(#745)은 브리지 안의 순수 함수다: 기간 `mcp/period.js`, 분류·가맹점 후보 `mcp/resolve.js`(별칭 사전은 코드 상수).
   «오늘» 은 브리지 프로세스의 로컬 날짜다(루프백만 허용하므로 앱과 같은 기기). 합계는 `GET /api/transactions/summary/spending` 이 낸다
 - MCP Prompts(`mcp/prompts.js`)는 툴 호출 순서를 적은 문장이고 데이터를 읽지 않는다
@@ -239,6 +241,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
   사용자 확인 → `ft_categorize_apply`(쓰기 게이트). 서버는 `routes/merchantCategories.js` + `services/merchantCategorize.js` 로,
   기존 프리뷰 토큰 패턴(ADR 0008, 지시를 다시 받아 재계산한 지문 비교)을 따른다. `remember` 는 `merchant_category_map.source='llm_confirmed'`
   로 적고, 등급은 manual > llm_confirmed > kakao > history(`canOverwrite`). 지금 이 매핑을 읽어 임포트에 자동 적용하는 경로는 없다
+- 이상 결제(#749) 탐지는 `src/services/anomalyDetect.js` 순수 함수(임계값은 코드 상수)이고 `GET /api/anomalies` 가 부른다.
+  «정상» 판정은 `anomaly_dismissals`(마이그레이션 036)에 남아 기기를 바꿔도 유지된다. `ft_list_anomalies` 는 할부 중복 후보와
+  무결성 검사도 함께 부르되, 무결성 검사는 표본에 승인번호가 섞여 있어 이름·건수만 낸다
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
