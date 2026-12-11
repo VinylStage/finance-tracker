@@ -1366,7 +1366,7 @@ describe('L. 반복 거래·구독 툴(#744)', () => {
       const p = await api('POST', '/api/payment-methods', { name: '테스트L결제수단', type: '신용' });
       assert.equal(p.status, 201, p.text);
       pm = p.body.id;
-      // 미래 시작 규칙 셋(따라잡기가 아무것도 만들지 않게). 월 환산 규칙을 본다.
+      // 오늘 시작하는 규칙(오늘 유효, 따라잡기가 거의 만들지 않음). 월 환산 규칙을 본다.
       // 수입·저축 규칙은 지출 합에서 빠져야 한다.
       for (const [merchant, amount, freq, extra, categoryId = food] of [
         ['테스트L월구독', 12000, 'monthly', {}],
@@ -1374,10 +1374,12 @@ describe('L. 반복 거래·구독 툴(#744)', () => {
         ['테스트L일일', 1000, 'daily', {}],
         ['테스트L월급', 2000000, 'monthly', {}, salary],
         ['테스트L적금', 300000, 'monthly', {}, saving],
+        // 켜져 있지만 기간이 끝난 규칙. 합계에 들어가면 안 된다(#837).
+        ['테스트L끝난규칙', 50000, 'monthly', { starts_on: '2026-01-05', ends_on: '2026-01-31' }],
       ]) {
         const r = await api('POST', '/api/recurring-rules', {
           category_id: categoryId, merchant, amount, day_of_month: 5, payment_method_id: pm,
-          freq, interval: 1, starts_on: '2099-01-05', memo: '비밀 메모', ...extra,
+          freq, interval: 1, starts_on: ymdMonthsAgo(0, new Date().getDate()), memo: '비밀 메모', ...extra,
         });
         assert.equal(r.status, 201, r.text);
       }
@@ -1414,6 +1416,10 @@ describe('L. 반복 거래·구독 툴(#744)', () => {
       Object.fromEntries(Object.entries(s.activeMonthly.byMajorType).map(([k, v]) => [k, v.value])),
       { 변동필수: spending, 수입: 2000000, 저축: 300000 },
     );
+    const ended = s.rules.find((r) => r.merchant === '테스트L끝난규칙');
+    assert.equal(ended.isActive, true);
+    assert.equal(ended.inEffect, false, '켜져 있어도 기간이 끝나면 합계에서 빠진다');
+    assert.equal(s.activeCount, 5);
     assert.equal(hasKeyDeep(s, 'memo'), false);
   });
 

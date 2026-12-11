@@ -722,14 +722,19 @@ const TOOLS = [
     write: false,
     async handler(client, args = {}) {
       const rows = await client.get(`/api/recurring-rules${args.includeInactive ? '?include_inactive=1' : ''}`);
-      const rules = (rows || []).map(projectRule);
-      const active = rules.filter((r) => r.isActive);
+      const today = localToday();
+      // 켜져 있어도 기간이 끝났거나 아직 시작 안 한 규칙은 지금 나가는 돈이 아니다(#837).
+      const rules = (rows || []).map(projectRule).map((r) => ({
+        ...r,
+        inEffect: r.isActive && (!r.startsOn || r.startsOn <= today) && (!r.endsOn || r.endsOn >= today),
+      }));
+      const active = rules.filter((r) => r.inEffect);
       return {
         generatedAt: generatedAt(),
         rules,
         activeCount: active.length,
         activeMonthly: splitTotals(active, (r) => r.monthlyEquivalent.value),
-        note: '월 환산 합은 켜진 규칙만 더한다. spending 은 수입·저축 분류를 뺀 지출 규칙 합이다. 규칙에 없는 반복 결제(카드 자동결제 등)는 빠져 있을 수 있다 — ft_recurring_suggestions 로 찾는다.',
+        note: '월 환산 합은 오늘 유효한 규칙(inEffect: 켜져 있고 시작일~종료일 안)만 더한다. spending 은 수입·저축 분류를 뺀 지출 규칙 합이다. 규칙에 없는 반복 결제(카드 자동결제 등)는 빠져 있을 수 있다 — ft_recurring_suggestions 로 찾는다.',
       };
     },
   },
