@@ -2081,3 +2081,20 @@
 - **Body**: `{ as_of_date: 'YYYY-MM-DD', amount: 정수(원), memo? }`
 - **동작**: 보유현금 스냅샷을 추가한다(현재시점 리셋). 과거 거래는 지우지 않는다 — 투영의 출발점만 옮긴다
 - **응답**: 201 `{id, as_of_date, amount}` · 400 형식 오류
+
+## draftImport.js
+
+영수증·명세서·문자에서 읽어 낸 거래 초안 입력(#748). 미리보기 → 확인 → 저장(ADR 0008). 파싱은 클라이언트 쪽 LLM 이
+하고 이 라우트는 구조화된 초안만 받는다. 초안 스키마에 카드번호·승인번호·계좌번호 필드는 없다.
+
+### POST /api/draft-import/preview
+- **Body**: `{ source: 'receipt'|'statement'|'sms'|'other', rows: [{ date, amount, merchant, paymentMethodId?, paymentMethodHint?, categoryId?, installmentMonths?, memo? }] }` (200행까지)
+- **동작**: **DB 를 바꾸지 않는다.** 행마다 검사하고(틀린 행은 `valid:false` + `errors`, 전체를 거부하지 않음), 가맹점·메모에 숫자(또는 `*`)가 12자 이상 이어지고 숫자가 4개 이상이면 그 행을 거부한다. 중복 후보 `duplicateOf` = 같은 금액·날짜 ±1일·같아 보이는 가맹점(`installmentDuplicates.merchantMatches`)의 기존 거래 id. 초안 안 중복은 `duplicateInDraft`. `installmentMonths >= 2` 면 `kind:'installment'`. 분류는 지정 > `merchant_category_map` > 같은 이름 가맹점의 최근 수동 거래 분류 > 없음(저장 시 미분류)
+- **응답**: `{ source, rows:[{idx, valid, errors[], warnings[], kind, normalized:{date,amount,merchant,memo,installmentMonths,paymentMethodId,paymentMethod,categoryId,category,categoryBasis}, duplicateOf[], duplicateInDraft}], preview_token, undoable:true }`
+- **오류**: 400 source·rows 오류
+
+### POST /api/draft-import/commit
+- **Body**: 미리보기와 같은 `source`·`rows` + `include`(저장할 행 번호) + `preview_token`
+- **동작**: 다시 계산한 지문이 같을 때만 쓴다. `include` 에 무효 행·할부 행·없는 번호가 있으면 전부 거부한다(400). 한 트랜잭션·한 요청이라 `action_id` 하나. MCP 브리지 요청이면 actor=mcp 라 실행취소 대상이다(오너 결정 2026-12-11). 결제방식은 일시불
+- **응답**: 201 `{ ok:true, imported, transactionIds[], skipped:[{idx, reason:'invalid'|'installment'|'not_included'}], action_id }`
+- **오류**: 428 `{preview_required:true}` · 409 `{preview_stale:true}` · 400

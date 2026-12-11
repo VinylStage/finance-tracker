@@ -32,7 +32,7 @@ CSS 에서 사라진다.
 
 <!-- inventory:start -->
 
-### 백엔드 라우트 (26개 파일 / API 마운트 26개)
+### 백엔드 라우트 (27개 파일 / API 마운트 27개)
 
 | 마운트 | 파일 |
 |---|---|
@@ -51,6 +51,7 @@ CSS 에서 사라진다.
 | `/api/data` | `data.js` |
 | `/api/data-integrity` | `dataIntegrity.js` |
 | `/api/debts` | `debts.js` |
+| `/api/draft-import` | `draftImport.js` |
 | `/api/exchange` | `exchange.js` |
 | `/api/export` | `export.js` |
 | `/api/guide` | `guide.js` |
@@ -63,9 +64,9 @@ CSS 에서 사라진다.
 | `/api/stocks` | `stocks.js` |
 | `/api/transactions` | `transactions.js` |
 
-### 서비스 (28개)
+### 서비스 (29개)
 
-`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
+`auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
 
 ### 프론트엔드 페이지 (13개)
 
@@ -221,6 +222,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 대화형 카드 추천(#747) `ft_recommend_card` 는 새 계산을 하지 않는다. 자유 텍스트를 가맹점·분류로 맞추는 순수 함수(`mcp/recommend.js`)가
   앞에 서고, 혜택 계산은 `GET /api/card-strategy/estimate`, 실적은 `/thresholds` 를 부른다. 분류는 사용자 지정 > 그 가맹점의 지난 거래 분류 >
   말 순서다(카드사는 가맹점 업종으로 혜택을 가른다). 둘이 다르면 확신을 «낮음» 으로 두고 대안 분류로도 계산한다
+- 초안 입력(#748): 파싱은 클라이언트 LLM, 앱은 `routes/draftImport.js` + `services/draftImport.js` 에서 검사·중복 판정(할부 중복 탐지의
+  `merchantMatches` 재사용)·저장만 한다. 초안 스키마에 카드·승인·계좌번호 필드가 없고, 긴 숫자열은 거부한다. 할부 초안은 저장하지 않는다(ADR 0001).
+  저장은 한 요청이라 action 하나, MCP 요청이면 actor=mcp 로 되돌릴 수 있다
 
 | 환경변수 | 기본값 | 뜻 |
 |---|---|---|
