@@ -74,6 +74,7 @@ function createClient({ baseUrl = DEFAULT_BASE_URL, fetchImpl = globalThis.fetch
     get: (path) => request('GET', path),
     // 계산만 하는 POST 에 쓴다(예: 할부 청구 미리보기). 쓰기 툴 게이트는 툴의 write 로 건다.
     post: (path, body) => request('POST', path, body),
+    del: (path) => request('DELETE', path),
   };
 }
 
