@@ -74,7 +74,7 @@ const INSTALLMENT_SCHEDULE_FIELDS = [
 //
 // 이 구분이 없으면 실행취소(#300)가 판단할 근거가 없다 — 사용자가 되돌리기를
 // 눌렀을 때 자기가 하지 않은 시스템 작업이 취소되면 안 된다.
-const AUDIT_ACTORS = ['user', 'system', 'import'];
+const AUDIT_ACTORS = ['user', 'mcp', 'system', 'import'];
 
 // audit_log.op 허용값의 정본(#297).
 //
