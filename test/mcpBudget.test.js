@@ -39,7 +39,7 @@ describe('mcp/budget', () => {
       spent: 40000, spentToDate: 30000, recordedAhead: 10000, recurringAhead: 5000, trendBase: 20000,
     }), CURRENT, budgetStatus);
     assert.equal(c.projection.spentToDate, 30000);
-    assert.deepEqual(c.projection.scheduledAhead, { recordedInstallments: 10000, recurring: 5000 });
+    assert.deepEqual(c.projection.scheduledAhead, { recordedAhead: 10000, recurring: 5000 });
     // 20000 / 10일 × 남은 20일
     assert.equal(c.projection.trendAhead, 40000);
     assert.equal(c.projection.projectedMonthEnd, 30000 + 15000 + 40000);

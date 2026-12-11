@@ -214,7 +214,9 @@ LLM 클라이언트(Claude Desktop 등)가 가계부를 읽게 하는 별도 프
 - 계산만 하는 POST(`/api/installments/billing-estimate`)는 쓰기가 아니라서 읽기 툴로 연다(#743)
 - 카드 혜택 요약(`mcp/benefitSummary.js`)은 `rule_json` 해석을 `src/services/benefitRules` 에서
   그대로 가져온다. DB 를 열지 않는 순수 모듈이라 경계 안이고, 요약과 앱 계산이 같은 해석을 쓴다(#742)
-- 쓰기 툴은 지금 `ft_toggle_threshold_exclusion`(전월실적 제외 토글) 하나다(#742)
+- 쓰기 툴: `ft_toggle_threshold_exclusion`(#742), 거래 추가·고치기·지우기와 카테고리 월 예산, `ft_undo`(#741).
+  전부 기존 라우트를 거친다. 파생 거래 잠금은 라우트가 하고 브리지는 거부 문장을 그대로 돌려준다. 지운 카테고리·결제수단(#677)은
+  브리지가 활성 목록으로 먼저 거른다. 전체 삭제·임포트 라우트는 툴로 열지 않는다(테스트로 잠금). `ft_undo` 는 actor 가 mcp 인 작업만 되돌린다
 - 자연어 해석(#745)은 브리지 안의 순수 함수다: 기간 `mcp/period.js`, 분류·가맹점 후보 `mcp/resolve.js`(별칭 사전은 코드 상수).
   «오늘» 은 브리지 프로세스의 로컬 날짜다(루프백만 허용하므로 앱과 같은 기기). 합계는 `GET /api/transactions/summary/spending` 이 낸다
 - MCP Prompts(`mcp/prompts.js`)는 툴 호출 순서를 적은 문장이고 데이터를 읽지 않는다

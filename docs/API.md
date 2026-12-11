@@ -1426,7 +1426,7 @@
   }
   ```
   - `spent` 는 `budget-status` 와 같은 값(그 달 전체)이고 `spentToDate + recordedAhead` 와 같다
-  - `recordedAhead`: 오늘 뒤 날짜로 이미 기록된 거래(대개 할부 회차)
+  - `recordedAhead`: 오늘 뒤 날짜로 이미 기록된 거래. 할부 회차는 늘 «할부회차금» 분류라 다른 분류에서는 대개 0
   - `recurringAhead`: 오늘 뒤 반복거래 발생분 중 아직 거래가 없는 것의 합
   - `trendBase`: 오늘까지 직접 입력·임포트(`origin='manual'`) 거래만. 파생·반복 거래는 빠진다
 - **에러 케이스**:

@@ -57,7 +57,7 @@ function projectCategory(row, meta, budgetStatus) {
     over: status.over,
     projection: {
       spentToDate: toDate,
-      scheduledAhead: { recordedInstallments: recorded, recurring },
+      scheduledAhead: { recordedAhead: recorded, recurring },
       trendAhead,
       projectedMonthEnd: projected,
       projectedLevel: projected === null ? null : budgetStatus(projected, budget).level,

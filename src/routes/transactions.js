@@ -679,7 +679,8 @@ router.get('/summary/budget-status', (req, res) => {
 //
 // - spent: 예산 대비 지출(budget-status·대시보드)과 같은 값. 그 달 전체 거래(미래 날짜 회차 포함)
 // - spentToDate: 오늘까지 날짜의 거래
-// - recordedAhead: 오늘 뒤 날짜로 이미 기록된 거래(대개 할부 회차). spent = spentToDate + recordedAhead
+// - recordedAhead: 오늘 뒤 날짜로 이미 기록된 거래. spent = spentToDate + recordedAhead.
+//   할부 회차는 늘 «할부회차금» 분류라(constants DERIVED_CATEGORIES) 다른 분류에서는 대개 0 이다
 // - recurringAhead: 오늘 뒤에 올 반복거래 발생분 중 아직 거래가 안 만들어진 것
 // - trendBase: 오늘까지 직접 입력·임포트 거래(manual)만. 파생·반복 거래는 추세에 넣지 않는다
 router.get('/summary/budget-projection', (req, res) => {
