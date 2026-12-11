@@ -58,6 +58,7 @@ app.use('/api/data-integrity', require('./routes/dataIntegrity'));
 app.use('/api/advisor',      require('./routes/advisor'));
 app.use('/api/draft-import', require('./routes/draftImport'));
 app.use('/api/merchant-categories', require('./routes/merchantCategories'));
+app.use('/api/anomalies',    require('./routes/anomalies'));
 
 // 감사로그 정리(#367). 기동 시 1회, **catch-up 보다 먼저** 돈다.
 //
