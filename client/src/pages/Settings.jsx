@@ -1121,11 +1121,13 @@ function TransactionsBackupSection() {
 // 있어 결제수단별로 신규·건너뜀을 보여 준다. 건너뜀 사유를 숨기면 할부·환불이
 // 왜 빠졌는지 알 수 없다.
 const BANKSALAD_SKIP_LABELS = {
-  before_cutoff: '이미 있는 기간',
+  before_since: '시작일 이전',
   refund_pair: '결제·환불 짝',
+  refund_unpaired: '짝 없는 환불',
   installment: '등록된 할부',
   recurring: '반복 거래',
-  duplicate: '중복',
+  duplicate: '이미 있음',
+  paid_by_card: '카드 결제와 같음',
 };
 
 function won(n) {
@@ -1182,7 +1184,7 @@ function BanksaladImportSection() {
   return (
     <div className="bg-surface shadow-card rounded-card border border-line p-5 space-y-4">
       <h2 className="text-sm font-semibold text-body">뱅크샐러드 가져오기</h2>
-      <p className="text-xs text-caption">뱅크샐러드에서 내보낸 가계부 엑셀의 카드 지출을 넣습니다. 결제수단마다 앱에 마지막으로 입력된 날 이후만 들어가고, 등록된 할부·반복 거래·중복은 건너뜁니다. 새 할부는 구매일에 전체 금액으로 들어오므로 카드사 청구서를 보고 할부로 등록해 주세요.</p>
+      <p className="text-xs text-caption">뱅크샐러드에서 내보낸 가계부 엑셀의 지출을 넣습니다. 앱에 이미 있는 거래(하루 차이까지)와 등록된 할부·반복 거래, 카드 결제와 겹치는 간편결제는 건너뜁니다. 새 할부는 구매일에 전체 금액으로 들어오므로 카드사 청구서를 보고 할부로 등록해 주세요.</p>
       <div className="flex flex-wrap gap-3 items-center">
         <label className="cursor-pointer bg-brand-tint hover:bg-brand-tint border border-brand-tint text-brand-text text-sm px-4 py-2 rounded-control transition-colors">
           뱅크샐러드 파일 선택
@@ -1201,10 +1203,14 @@ function BanksaladImportSection() {
               <div key={m.method} className="text-body break-all">
                 <span className="font-medium">{m.method}</span>
                 {` → ${m.paymentMethod} · 신규 ${won(m.new)}건 ${won(m.newAmount)}원`}
-                {m.cutoff && ` · ${m.cutoff} 이후`}
                 {Object.entries(m.skipped).filter(([, n]) => n > 0).map(([k, n]) => ` · ${BANKSALAD_SKIP_LABELS[k]} ${won(n)}`).join('')}
               </div>
             ))}
+            {preview.unpairedRefunds?.length > 0 && (
+              <div className="text-caption">
+                넣지 않는 환불·캐시백 {won(preview.unpairedRefunds.length)}건 (원래 결제를 찾지 못함): {preview.unpairedRefunds.map((r) => `${r.date} ${r.merchant} ${won(r.amount)}원`).join(', ')}
+              </div>
+            )}
             {preview.unmapped.length > 0 && (
               <div className="text-caption">
                 넣지 않는 결제수단: {preview.unmapped.map((u) => `${u.method}(${won(u.rows)}건)`).join(', ')}
