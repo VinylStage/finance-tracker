@@ -1122,6 +1122,7 @@ function TransactionsBackupSection() {
 // 왜 빠졌는지 알 수 없다.
 const BANKSALAD_SKIP_LABELS = {
   before_since: '시작일 이전',
+  excluded: '제외 목록',
   refund_pair: '결제·환불 짝',
   refund_unpaired: '짝 없는 환불',
   installment: '등록된 할부',
@@ -1209,6 +1210,11 @@ function BanksaladImportSection() {
             {preview.unpairedRefunds?.length > 0 && (
               <div className="text-caption">
                 넣지 않는 환불·캐시백 {won(preview.unpairedRefunds.length)}건 (원래 결제를 찾지 못함): {preview.unpairedRefunds.map((r) => `${r.date} ${r.merchant} ${won(r.amount)}원`).join(', ')}
+              </div>
+            )}
+            {preview.excludeUnmatched?.length > 0 && (
+              <div className="text-caption">
+                제외 목록 중 맞는 행이 없는 항목 {won(preview.excludeUnmatched.length)}건 (매핑 파일 확인): {preview.excludeUnmatched.map((e) => `${e.index + 1}번 ${e.date} ${won(e.amount)}원`).join(', ')}
               </div>
             )}
             {preview.unmapped.length > 0 && (
