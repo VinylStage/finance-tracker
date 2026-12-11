@@ -51,12 +51,12 @@ ${COMMON_RULES}`)];
 
 순서
 1. ft_resolve_period { text: "${month}" } 로 달을 정한다.
-2. ft_budget_vs_actual { month: <YYYY-MM> } 를 부른다.
-3. ratio 가 1 이상인 분류(초과)와 0.8 이상 1 미만인 분류(주의)를 나눈다.
-4. 초과 분류마다 ft_spending_query { categoryIds: [id], from, to, groupBy: "merchant" } 로 어디에 썼는지 본다.
-5. 이번 달이면 남은 날 수를 말하고, 주의 분류는 남은 예산을 말한다.
+2. ft_budget_status { month: <YYYY-MM> } 를 부른다. 판정(level)은 앱이 준 값을 그대로 쓴다. 비율로 다시 판정하지 않는다.
+3. level 이 over 인 분류(초과)와 caution 인 분류(주의)를 나눈다. 지금은 normal 이어도 projection.committedLevel(정해진 지출 포함)이나 projectedLevel(월말 추정)이 caution·over 면 따로 «넘을 수 있음» 으로 묶는다.
+4. 초과 분류마다 ft_spending_query { categoryIds: [categoryId], from, to, groupBy: "merchant" } 로 어디에 썼는지 본다.
+5. 이번 달이면 남은 날 수와 dailyAllowanceLeft(하루 쓸 수 있는 돈)를 말한다. 월말 추정은 정해진 지출과 추세를 나눠 말한다.
 
-예산이 없는 분류는 점검 대상이 아니다. 예산 사용액에는 할부 회차가 들어 있다(basis 참고).
+예산이 없는 분류는 점검 대상이 아니다. 할부 회차는 «할부회차금» 분류에만 잡힌다. 그 분류에 예산이 없으면 할부는 점검에 안 나온다(assumptions 참고).
 
 규칙
 ${COMMON_RULES}`)];
