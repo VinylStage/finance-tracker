@@ -10,14 +10,18 @@ const { runAs } = require('../utils/auditContext');
 //
 // - actor='user' 만: 사용자가 하지 않은 일을 되돌릴 수 있으면 안 된다. 특히
 //   GET 마다 도는 만료 할부 스윕(#205)이 "가장 최근 작업" 이 되기 쉽다.
+// - actor='mcp' 도 포함한다(ADR 0011): AI 가 MCP 로 잘못 쓴 것을 화면에서
+//   되돌릴 수 있어야 한다. 시스템 작업(system)은 계속 제외한다.
 // - undone_at IS NULL: 이미 되돌린 그룹은 두 번 되돌리지 않는다.
 // - undo_of IS NULL: 되돌리기가 만든 로그가 다시 후보가 되면 사실상 redo 이고,
 //   반복 클릭 시 원상복구가 무한히 오간다.
 // - RESTORE 제외: 백업 복원은 되돌리기의 단위가 아니다. 그건 백업 복원의 일이다.
+const UNDOABLE_ACTORS = new Set(['user', 'mcp']);
+
 const CANDIDATE_SQL = `
   SELECT action_id, MAX(id) AS last_id
   FROM audit_log
-  WHERE actor = 'user'
+  WHERE actor IN ('user', 'mcp')
     AND undone_at IS NULL
     AND undo_of IS NULL
     AND action_id NOT IN (
@@ -99,7 +103,7 @@ function applyUndo(db, actionId) {
   if (entries.some((e) => e.op === 'RESTORE')) {
     return reject('백업 복원은 되돌리기로 취소할 수 없어요. 백업 파일에서 다시 불러와 주세요.');
   }
-  if (entries.some((e) => e.actor !== 'user')) {
+  if (entries.some((e) => !UNDOABLE_ACTORS.has(e.actor))) {
     return reject('자동으로 처리된 작업이라 되돌릴 수 없어요.');
   }
 
