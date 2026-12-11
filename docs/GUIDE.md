@@ -299,17 +299,15 @@ claude mcp add finance-tracker -- node /path/to/finance-tracker/mcp/server.js
 
 지금 쓸 수 있는 도구는 모두 읽기 전용입니다.
 
-| 도구 | 하는 일 |
-|---|---|
-| `ft_status` | 앱 상태, 오늘 날짜, 거래가 있는 연도 |
-| `ft_list_categories` | 카테고리와 월 예산 |
-| `ft_list_payment_methods` | 결제수단과 카드 상품 |
-| `ft_installments` | 할부별 남은 회차·월 청구액·수수료, 이번 달 할부 합계 |
-| `ft_installment_billing_estimate` | 아직 등록하지 않은 할부의 회차별 청구액 미리보기 |
-| `ft_revolving` | 리볼빙 월별 이월·청구·수수료, 현재 이월 잔액 |
-| `ft_debts` | 부채 잔액·금리·마이너스통장 한도 여유 |
-| `ft_debt_interest_projection` | 마이너스통장 하나의 기간별 이자 예측 |
-| `ft_savings` | 적금의 월 납입액·만기일·예상 수령액 |
+- `ft_status`: 앱 상태, 오늘 날짜, 거래가 있는 연도
+- `ft_list_categories`: 카테고리와 월 예산
+- `ft_list_payment_methods`: 결제수단과 카드 상품
+- `ft_installments`: 할부별 남은 회차·월 청구액·수수료, 이번 달 할부 합계
+- `ft_installment_billing_estimate`: 아직 등록하지 않은 할부의 회차별 청구액 미리보기
+- `ft_revolving`: 리볼빙 월별 이월·청구·수수료, 현재 이월 잔액
+- `ft_debts`: 부채 잔액·금리·마이너스통장 한도 여유
+- `ft_debt_interest_projection`: 마이너스통장 하나의 기간별 이자 예측
+- `ft_savings`: 적금의 월 납입액·만기일·예상 수령액
 
 카드 승인번호와 부채 메모는 어떤 도구도 AI 에 보내지 않습니다.
 
