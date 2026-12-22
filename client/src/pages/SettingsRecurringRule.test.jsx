@@ -361,6 +361,19 @@ describe('등록', () => {
 });
 
 describe('수정', () => {
+  it('시작일이 빈 규칙은 시작일을 비운 채 저장한다', async () => {
+    mockApi({ rules: [{ ...ACTIVE_RULE, starts_on: null }] });
+    renderSettings();
+    const sec = await ruleSection();
+    await sec.findByText(/넷플릭스/);
+    await userEvent.click(sec.getByRole('button', { name: '수정' }));
+    expect(sec.getByLabelText('시작일').required).toBe(false);
+    await userEvent.clear(sec.getByLabelText('금액'));
+    await userEvent.type(sec.getByLabelText('금액'), '18000');
+    await userEvent.click(sec.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(put).toHaveBeenCalledWith('/api/recurring-rules/20', expect.objectContaining({ amount: 18000, starts_on: null })));
+  });
+
   it('규칙 값을 채워서 연다', async () => {
     renderSettings();
     const sec = await ruleSection();

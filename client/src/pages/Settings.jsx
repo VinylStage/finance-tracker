@@ -672,7 +672,8 @@ function RecurringRuleSection({ rules, categories, paymentMethods, onChanged }) 
           )}
           <div>
             <label htmlFor="rule-starts-on" className="block text-xs text-caption mb-1">시작일</label>
-            <input id="rule-starts-on" type="date" className={inp} value={form.starts_on} onChange={e => setForm(f => ({ ...f, starts_on: e.target.value }))} required />
+            <input id="rule-starts-on" type="date" className={inp} value={form.starts_on} onChange={e => setForm(f => ({ ...f, starts_on: e.target.value }))} required={!form.starts_on_unset} />
+            {form.starts_on_unset && <p className="text-xs text-caption mt-1">비워 두면 시작일 없이 저장돼요</p>}
           </div>
           <div>
             <label htmlFor="rule-ends-on" className="block text-xs text-caption mb-1">종료일</label>

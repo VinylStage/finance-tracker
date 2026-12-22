@@ -1796,18 +1796,19 @@
 ### POST / PUT /api/recurring-rules — 늘어난 필드
 - `freq` (optional, default `monthly`): `daily` / `monthly` / `yearly`
 - `interval` (optional, default 1): 1 이상
-- `starts_on` (optional): `YYYY-MM-DD`. **생략하면 새 규칙은 오늘, 수정은 기존 값**
+- `starts_on` (optional): `YYYY-MM-DD`. **생략하면 새 규칙은 오늘, 수정은 기존 값**(기존 값이 비어 있으면 빈 채로 둔다, #840)
+  - 시작일이 빈 규칙의 `interval` 을 2 이상으로 바꾸거나 그 상태로 `freq` 를 바꾸면 `starts_on` 이 필요하다. 없으면 400(`starts_on is required when interval is 2 or more`)
   - **하한(#679)**: 오늘 기준 10년 전보다 과거면 400(`starts_on must not be earlier than <날짜> (10 years ago)`). 수정에서는 기존 값과 다를 때만 검사한다
 - `ends_on` (optional): `YYYY-MM-DD` 또는 null(무기한). `starts_on` 보다 빠르면 400
 - `month_of_year` (optional): 1~12. `freq='yearly'` 에서만 의미가 있다
-- `day_of_month`: `monthly`/`yearly` 면 required. `daily` 면 생략 가능하고 `starts_on` 의 일자로 채운다
+- `day_of_month`: `monthly`/`yearly` 면 required. `daily` 면 생략 가능하고 `starts_on` 의 일자로 채운다(시작일이 비어 있으면 기존 일자)
 
 - **비고**: 보내지 않은 반복 필드는 **기존 값을 잇는다.** 일부만 보내는 호출부가
   있어서(재활성화), 안 보낸 값을 기본값으로 덮으면 연 반복의 지정 월과 종료일이
   조용히 사라진다. 명시적 `null` 은 지우려는 뜻이므로 값이 아니라 키의 유무로 가른다.
 
   `starts_on` 을 API 에서 선택으로 둔 이유는 생략한 기존 호출을 400 으로 만들면 이미
-  있는 경로가 깨지기 때문이다. 화면은 필수로 받는다.
+  있는 경로가 깨지기 때문이다. 화면은 필수로 받는다. 시작일 없이 저장된 옛 규칙을 고칠 때만 비워 둘 수 있다.
 
 ## banksaladImport.js
 

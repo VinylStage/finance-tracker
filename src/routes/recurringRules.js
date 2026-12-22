@@ -41,7 +41,8 @@ function isYMD(s) { return typeof s === 'string' && isRealDate(s); }
 //
 // 생략했을 때 무엇으로 채우는지가 만들 때와 고칠 때 다르다. 수정에서 오늘로
 // 채우면 **시작일을 안 보낸 클라이언트가 규칙의 시작일을 조용히 날린다.**
-// 기존 행이 있으면 그 값을 잇고, 새 규칙일 때만 오늘로 본다.
+// 기존 행이 있으면 그 값을 잇고, 새 규칙일 때만 오늘로 본다. 기존 값이 비어 있으면
+// 빈 채로 둔다(#840). 오늘로 채우면 `/due` 와 MCP 합계가 그 앞 기간을 «시작 전» 으로 센다.
 // 보내지 않은 반복 필드는 기존 값을 잇는다. 이 라우트는 일부 필드만 보내는
 // 호출부가 있고(재활성화), 안 보낸 값을 기본값으로 덮으면 **연 반복의 지정 월이나
 // 종료일이 조용히 사라진다.** 명시적으로 null 을 보낸 것은 지우려는 뜻이므로
@@ -51,13 +52,14 @@ function normalizeRuleBody(body, existing = null) {
 
   const freq = body.freq || existing?.freq || 'monthly';
   const rawStart = carry('starts_on', null);
-  const startsOn = rawStart == null ? (existing?.starts_on || localToday()) : rawStart;
+  const startsOn = rawStart == null ? (existing ? existing.starts_on : localToday()) : rawStart;
 
   // daily 는 day_of_month 를 안 쓴다(발생일은 starts_on + interval 로 정해진다).
   // 그래도 컬럼이 NOT NULL 이라 값은 있어야 하므로 시작일의 일자를 넣는다.
   let dayOfMonth = carry('day_of_month', null);
-  if (dayOfMonth == null && freq === 'daily' && isYMD(startsOn)) {
-    dayOfMonth = Number(startsOn.slice(8, 10));
+  // 시작일이 빈 규칙은 기존 일자를 잇는다.
+  if (dayOfMonth == null && freq === 'daily') {
+    dayOfMonth = isYMD(startsOn) ? Number(startsOn.slice(8, 10)) : existing?.day_of_month;
   }
 
   return {
@@ -92,11 +94,12 @@ function validateRuleBody(body) {
     const n = asInt(body.interval);
     if (n === null || n < 1) return 'interval must be an integer of at least 1';
   }
-  if (!isYMD(body.starts_on)) return 'starts_on must be YYYY-MM-DD';
+  // null 은 시작일 없이 저장된 옛 규칙을 고칠 때만 온다(#840). 새 규칙은 오늘로 채워진다.
+  if (body.starts_on !== null && !isYMD(body.starts_on)) return 'starts_on must be YYYY-MM-DD';
   if (body.ends_on !== undefined && body.ends_on !== null && body.ends_on !== '') {
     if (!isYMD(body.ends_on)) return 'ends_on must be YYYY-MM-DD';
     // 'YYYY-MM-DD' 는 사전순 비교가 곧 시간순이다.
-    if (body.ends_on < body.starts_on) return 'ends_on must not be earlier than starts_on';
+    if (body.starts_on !== null && body.ends_on < body.starts_on) return 'ends_on must not be earlier than starts_on';
   }
   if (body.month_of_year !== undefined && body.month_of_year !== null && body.month_of_year !== '') {
     const m = asInt(body.month_of_year);
@@ -119,6 +122,15 @@ function startsOnFloorError(reqBody, body, existing = null) {
   if (existing && body.starts_on === existing.starts_on) return null;
   const floor = earliestStartsOn();
   return body.starts_on < floor ? `starts_on must not be earlier than ${floor} (${STARTS_ON_YEARS_BACK} years ago)` : null;
+}
+
+// 간격이 2 이상이면 시작일이 주기의 기준점이다. 시작일이 빈 규칙의 간격이나 주기를 그렇게
+// 바꾸면 매 따라잡기가 조회 시작일을 기준점으로 삼아 매달·매일 만든다. 그래서 시작일을 받는다(#840).
+// 이미 그렇게 저장된 규칙의 다른 필드를 고치는 것은 막지 않는다.
+function intervalAnchorError(body, existing) {
+  if (body.starts_on !== null || !(asInt(body.interval) > 1)) return null;
+  if (asInt(body.interval) === existing.interval && body.freq === existing.freq) return null;
+  return 'starts_on is required when interval is 2 or more';
 }
 
 // 규칙 행에 쓸 값으로 정리한다. INSERT 와 UPDATE 가 같은 정리를 쓰게 한다 —
@@ -383,7 +395,7 @@ router.put('/:id', numericBody(['is_active']), (req, res) => {
 
     const body = normalizeRuleBody(req.body, existing);
     // 비활성으로 «바꾸는» 것만 막는다(#677). 기존 규칙을 그대로 고치는 건 된다.
-    const err = validateRuleBody(body) || startsOnFloorError(req.body, body, existing) || inactiveRefError(db, body, existing);
+    const err = validateRuleBody(body) || startsOnFloorError(req.body, body, existing) || intervalAnchorError(body, existing) || inactiveRefError(db, body, existing);
     if (err) return res.status(400).json({ error: err });
     const c = ruleColumns(body);
     const result = db.prepare(`
