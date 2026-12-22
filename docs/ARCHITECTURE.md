@@ -32,7 +32,7 @@ CSS 에서 사라진다.
 
 <!-- inventory:start -->
 
-### 백엔드 라우트 (29개 파일 / API 마운트 29개)
+### 백엔드 라우트 (28개 파일 / API 마운트 28개)
 
 | 마운트 | 파일 |
 |---|---|
@@ -53,7 +53,6 @@ CSS 에서 사라진다.
 | `/api/data-integrity` | `dataIntegrity.js` |
 | `/api/debts` | `debts.js` |
 | `/api/draft-import` | `draftImport.js` |
-| `/api/exchange` | `exchange.js` |
 | `/api/export` | `export.js` |
 | `/api/guide` | `guide.js` |
 | `/api/installments` | `installments.js` |
@@ -66,9 +65,9 @@ CSS 에서 사라진다.
 | `/api/stocks` | `stocks.js` |
 | `/api/transactions` | `transactions.js` |
 
-### 서비스 (31개)
+### 서비스 (27개)
 
-`anomalyDetect.js` · `auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `ecosService.js` · `eximService.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kakaoCategoryMap.js` · `kakaoLocal.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
+`anomalyDetect.js` · `auditRetention.js` · `banksaladImport.js` · `benefitRules.js` · `cardBilling.js` · `cardComparison.js` · `cardExcelImport.js` · `cardOverseas.js` · `cardPolicy.js` · `cardRemap.js` · `cardStrategy.js` · `cardThreshold.js` · `csvImport.js` · `debtRate.js` · `debtRepayment.js` · `derivedTransactions.js` · `draftImport.js` · `installmentBilling.js` · `installmentDuplicates.js` · `installmentStatus.js` · `kisService.js` · `merchantCategorize.js` · `recurrence.js` · `recurrenceDetect.js` · `recurringCatchup.js` · `transactionOrigin.js` · `undo.js`
 
 ### 프론트엔드 페이지 (13개)
 
