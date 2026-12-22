@@ -107,6 +107,18 @@ describe('C. 저장 전 검사', () => {
   it('C-6. 시작일이 없으면 막는다', () => {
     expect(validateForm({ ...ok, starts_on: '' })).toMatch(/시작일/);
   });
+
+  it('C-7. 시작일 없이 저장된 규칙은 비운 채 통과하고 null 로 보낸다', () => {
+    const form = ruleToForm({ ...formToBody(ok), starts_on: null, ends_on: '2030-12-31' });
+    expect(validateForm(form)).toBe(null);
+    expect(formToBody(form).starts_on).toBe(null);
+    expect(formToBody({ ...form, starts_on: '2026-03-01' }).starts_on).toBe('2026-03-01');
+  });
+
+  it('C-8. 시작일 없이 저장된 규칙도 간격이 2 이상이면 시작일을 받는다', () => {
+    const form = ruleToForm({ ...formToBody(ok), starts_on: null });
+    expect(validateForm({ ...form, interval: '2' })).toMatch(/시작일/);
+  });
 });
 
 describe('D. 일정 표기', () => {

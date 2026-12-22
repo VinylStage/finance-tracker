@@ -10,6 +10,8 @@ export const EMPTY_RULE_FORM = {
   freq: 'monthly', interval: '1',
   day_of_month: '1', month_of_year: '',
   starts_on: '', ends_on: '',
+  // 시작일 없이 저장된 옛 규칙을 고치는 중인가. 그때만 시작일을 비운 채 저장할 수 있다(#840).
+  starts_on_unset: false,
   payment_method_id: '', payment_style: '일시불', memo: '',
 };
 
@@ -31,6 +33,7 @@ export function ruleToForm(rule) {
     day_of_month: String(rule.day_of_month ?? 1),
     month_of_year: rule.month_of_year ? String(rule.month_of_year) : '',
     starts_on: rule.starts_on || '',
+    starts_on_unset: !rule.starts_on,
     ends_on: rule.ends_on || '',
     payment_method_id: rule.payment_method_id ? String(rule.payment_method_id) : '',
     payment_style: rule.payment_style || '일시불',
@@ -75,7 +78,7 @@ export function formToBody(form) {
     // 나중에 주기를 월로 바꿨을 때 사용자가 정한 적 없는 날짜가 튀어나온다.
     day_of_month: form.freq === 'daily' ? null : num(form.day_of_month),
     month_of_year: form.freq === 'yearly' ? num(form.month_of_year) : null,
-    starts_on: form.starts_on || todayYMD(),
+    starts_on: form.starts_on || (form.starts_on_unset ? null : todayYMD()),
     ends_on: form.ends_on || null,
     payment_method_id: num(form.payment_method_id),
     payment_style: form.payment_style,
@@ -89,12 +92,14 @@ export function validateForm(form) {
   if (!form.category_id) return '카테고리를 골라 주세요.';
   if (!form.merchant?.trim()) return '가맹점/이름을 입력해 주세요.';
   if (form.amount === '' || Number.isNaN(Number(form.amount))) return '금액을 입력해 주세요.';
-  if (!form.starts_on) return '시작일을 입력해 주세요.';
+  if (!form.starts_on && !form.starts_on_unset) return '시작일을 입력해 주세요.';
 
   const interval = Number(form.interval);
   if (!Number.isInteger(interval) || interval < 1) return '간격은 1 이상이어야 해요.';
+  // 간격이 2 이상이면 시작일이 주기의 기준점이다.
+  if (!form.starts_on && interval > 1) return '간격이 2 이상이면 시작일을 입력해 주세요.';
 
-  if (form.ends_on && form.ends_on < form.starts_on) {
+  if (form.ends_on && form.starts_on && form.ends_on < form.starts_on) {
     return '종료일이 시작일보다 빠를 수 없어요.';
   }
   if (form.freq !== 'daily') {
