@@ -69,9 +69,10 @@ describe('A. 마이그레이션', () => {
 });
 
 describe('B. 정본 상수', () => {
-  test('B-1. AUDIT_ACTORS 가 시스템·임포트를 구분한다', () => {
+  test('B-1. AUDIT_ACTORS 가 시스템·임포트·MCP 를 구분한다', () => {
     // 사용자가 하지 않은 쓰기를 실행취소 후보에서 빼려면 이 구분이 필요하다.
-    assert.deepEqual(AUDIT_ACTORS, ['user', 'system', 'import']);
+    // mcp 는 MCP 브리지가 보낸 요청이다(ADR 0011).
+    assert.deepEqual(AUDIT_ACTORS, ['user', 'mcp', 'system', 'import']);
   });
 
   test('B-2. AUDIT_OPS 에 RESTORE 가 있다', () => {

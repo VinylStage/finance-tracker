@@ -3,8 +3,10 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db/init');
 const { serverError } = require('../utils/errors');
-const { numericBody } = require('../utils/validate');
+const { numericBody, requireIdParam } = require('../utils/validate');
 const { usageOf } = require('../services/activeRefs');
+// :id 형식은 한 곳에서 본다(#734).
+router.param('id', requireIdParam);
 
 router.get('/', (req, res) => {
   const includeInactive = req.query.include_inactive;
@@ -47,7 +49,7 @@ router.put('/:id', numericBody(['is_active']), (req, res) => {
   }
 });
 
-// GET /:id/delete-preview — 끄기 전에 이 결제수단를 쓰는 활성 반복규칙·거래 수를 준다(#677).
+// GET /:id/delete-preview — 끄기 전에 이 결제수단을 쓰는 활성 반복규칙·거래 수를 준다(#677).
 // 화면이 「규칙도 함께 끌까요」 를 묻는 근거다(ADR 0008 프리뷰 → 확인).
 router.get('/:id/delete-preview', (req, res) => {
   try {
@@ -59,7 +61,7 @@ router.get('/:id/delete-preview', (req, res) => {
   }
 });
 
-// DELETE /:id?stopRules=1 — 지우지 않고 끈다. stopRules 면 이 결제수단를 쓰는 활성 반복규칙도
+// DELETE /:id?stopRules=1 — 지우지 않고 끈다. stopRules 면 이 결제수단을 쓰는 활성 반복규칙도
 // 함께 끈다(#677). 안 끄면 그 규칙은 지금처럼 계속 거래를 만든다 — 고르는 건 사용자다.
 router.delete('/:id', (req, res) => {
   try {

@@ -2,13 +2,16 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db/init');
-const { asInt, missingFields, escapeLike, toIdList } = require('../utils/validate');
+const { asInt, missingFields, escapeLike, toIdList, requireIdParam, listParam } = require('../utils/validate');
 const { inactiveRefError } = require('../services/activeRefs');
+// :id 형식은 한 곳에서 본다(#734).
+router.param('id', requireIdParam);
 const { serverError } = require('../utils/errors');
 const { buildTransactionFilters } = require('../utils/transactionFilters');
 const { resolvePeriod, isRealDate } = require('../utils/period');
 const { isEditable, lockedMessage, findLocked, countLockedAll, derivedFilter } = require('../services/transactionOrigin');
 const { PAYMENT_STYLES } = require('../constants');
+const { occurrencesBetween } = require('../services/recurrence');
 const { pad2, lastNDates, mondayOf, lastNWeeks, lastNMonths, localYMD, monthBounds } = require('../utils/date');
 const { INCOME_CASE, EXPENSE_CASE, EXPENSE_ROW, installmentsDueForMonth, rangeTotalsByDate, monthlyTotalsInRange } = require('../utils/aggregation');
 
@@ -20,9 +23,12 @@ router.get('/', (req, res) => {
     const period = resolvePeriod(req.query);
     if (period.error) return res.status(400).json({ error: period.error });
 
-    // limit/offset 은 정수로 강제하고 범위를 제한한다(잘못된 값으로 인한 500·과도한 조회 방지)
-    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 100, 1), 500);
-    const offset = Math.max(Number.parseInt(req.query.offset, 10) || 0, 0);
+    // limit/offset 은 정수만 받고 범위를 제한한다(#734 — 12abc 를 12 로 읽지 않는다)
+    const lim = listParam(req.query.limit, { def: 100, min: 1, max: 500 });
+    const off = listParam(req.query.offset, { def: 0, min: 0 });
+    if (lim.error || off.error) return res.status(400).json({ error: 'limit·offset 은 정수여야 합니다.' });
+    const limit = lim.value;
+    const offset = off.value;
 
     // WHERE 절을 목록 쿼리와 카운트 쿼리가 공유한다(total 이 필터를 반영하도록)
     const { where, params: whereParams } = buildTransactionFilters(req.query);
@@ -508,6 +514,46 @@ router.delete('/:id', (req, res) => {
 });
 
 // GET /api/transactions/summary/dashboard — 대시보드 집계
+// 예산 대비 지출과 상위 가맹점은 대시보드(이번 달 고정)와 기간 지정 조회(#740)가
+// 같은 쿼리를 쓴다. 문자열을 두 번 적으면 한쪽만 고쳐진다(FND-13 유형) — 그러면
+// 화면 숫자와 MCP 툴 숫자가 어긋난다.
+//
+// 기간은 [start, endExclusive) 다.
+//
+// 예산 대비 지출은 EXPENSE_ROW 를 걸지 않는다. 대시보드가 원래 그렇게 셌다 —
+// 할부 회차·부채 이자 파생 거래도 그 카테고리 예산을 쓴 것으로 본다.
+function budgetStatusInRange(start, endExclusive) {
+  return db.prepare(`
+    SELECT c.name, c.major_type, c.monthly_budget,
+      COALESCE(SUM(t.amount),0) AS spent
+    FROM categories c
+    LEFT JOIN transactions t ON t.category_id = c.id AND t.date >= ? AND t.date < ?
+    WHERE c.is_active = 1 AND c.monthly_budget > 0
+    GROUP BY c.id
+  `).all(start, endExclusive);
+}
+
+function topMerchantsInRange(start, endExclusive, limit) {
+  return db.prepare(`
+    SELECT t.merchant AS merchant, SUM(t.amount) AS total, COUNT(*) AS count
+    FROM transactions t
+    JOIN categories c ON t.category_id = c.id
+    WHERE t.date >= ? AND t.date < ? AND c.major_type != '수입'
+      AND ${EXPENSE_ROW}
+      AND t.merchant IS NOT NULL AND t.merchant != ''
+    GROUP BY t.merchant
+    ORDER BY total DESC
+    LIMIT ?
+  `).all(start, endExclusive, limit);
+}
+
+// 하루 뒤 날짜. 포함 끝(to)을 배타 끝으로 바꿀 때 쓴다.
+function nextDay(ymd) {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + 1));
+  return dt.toISOString().slice(0, 10);
+}
+
 router.get('/summary/dashboard', (req, res) => {
   try {
     const now = new Date();
@@ -544,14 +590,7 @@ router.get('/summary/dashboard', (req, res) => {
       WHERE month = ?
     `).get(thisMonth).total;
 
-    const budgets = db.prepare(`
-      SELECT c.name, c.major_type, c.monthly_budget,
-        COALESCE(SUM(t.amount),0) AS spent
-      FROM categories c
-      LEFT JOIN transactions t ON t.category_id = c.id AND t.date >= ? AND t.date < ?
-      WHERE c.is_active = 1 AND c.monthly_budget > 0
-      GROUP BY c.id
-    `).all(monthStart, monthEnd);
+    const budgets = budgetStatusInRange(monthStart, monthEnd);
 
     // 카테고리별 지출 분석 (도넛 차트용)
     //
@@ -613,17 +652,7 @@ router.get('/summary/dashboard', (req, res) => {
     });
 
     // 이번 달 상위 5 가맹점
-    const topMerchants = db.prepare(`
-      SELECT t.merchant AS merchant, SUM(t.amount) AS total
-      FROM transactions t
-      JOIN categories c ON t.category_id = c.id
-      WHERE t.date >= ? AND t.date < ? AND c.major_type != '수입'
-        AND ${EXPENSE_ROW}
-        AND t.merchant IS NOT NULL AND t.merchant != ''
-      GROUP BY t.merchant
-      ORDER BY total DESC
-      LIMIT 5
-    `).all(monthStart, monthEnd);
+    const topMerchants = topMerchantsInRange(monthStart, monthEnd, 5);
 
     res.json({
       thisMonth, income, expense,
@@ -631,6 +660,162 @@ router.get('/summary/dashboard', (req, res) => {
       installmentsDue, revolvingPaid, budgets,
       categoryBreakdown, dailyTrend, weeklyTrend, monthlyTrend, topMerchants,
     });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/budget-status?month=YYYY-MM — 월 지정 예산 대비 지출(#740)
+//
+// 대시보드의 budgets 와 같은 계산이다. 대시보드는 이번 달만 주므로 지난달을 볼 수 없었다.
+// month 가 없으면 이번 달이다.
+router.get('/summary/budget-status', (req, res) => {
+  try {
+    const month = req.query.month || localYMD().slice(0, 7);
+    const period = resolvePeriod({ month });
+    if (period.error) return res.status(400).json({ error: period.error });
+    const [start, endExclusive] = monthBounds(month);
+    res.json({ month, data: budgetStatusInRange(start, endExclusive) });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/budget-projection?month=YYYY-MM — 예산 월말 추정 재료(#750)
+//
+// 예산이 있는 카테고리마다 «이미 쓴 것», «정해진 남은 지출», «추세의 바탕» 을 **나눠서** 준다.
+// 합쳐서 하나의 추정값만 주면 할부 회차처럼 이미 정해진 돈과 «이 속도로 쓰면» 이라는 추세가
+// 섞여, 어디까지가 확실한 숫자인지 알 수 없다. 추정 계산과 판정은 호출부(MCP 브리지)가 한다.
+//
+// - spent: 예산 대비 지출(budget-status·대시보드)과 같은 값. 그 달 전체 거래(미래 날짜 회차 포함)
+// - spentToDate: 오늘까지 날짜의 거래
+// - recordedAhead: 오늘 뒤 날짜로 이미 기록된 거래. spent = spentToDate + recordedAhead.
+//   할부 회차는 늘 «할부회차금» 분류라(constants DERIVED_CATEGORIES) 다른 분류에서는 대개 0 이다
+// - recurringAhead: 오늘 뒤에 올 반복거래 발생분 중 아직 거래가 안 만들어진 것
+// - trendBase: 오늘까지 직접 입력·임포트 거래(manual)만. 파생·반복 거래는 추세에 넣지 않는다
+router.get('/summary/budget-projection', (req, res) => {
+  try {
+    const today = localYMD();
+    const month = req.query.month || today.slice(0, 7);
+    const period = resolvePeriod({ month });
+    if (period.error) return res.status(400).json({ error: period.error });
+    const [start, endExclusive] = monthBounds(month);
+    const thisMonth = today.slice(0, 7);
+    const state = month < thisMonth ? 'past' : month > thisMonth ? 'future' : 'current';
+    const lastDay = Number(new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate());
+    // 오늘까지를 «지난 날» 로 센다. 지난달이면 전부, 다음 달이면 0.
+    const elapsedDays = state === 'past' ? lastDay : state === 'future' ? 0 : Number(today.slice(8, 10));
+    const cutoff = state === 'past' ? endExclusive : state === 'future' ? start : nextDay(today);
+
+    const rows = db.prepare(`
+      SELECT c.id, c.name, c.major_type, c.monthly_budget,
+        COALESCE(SUM(t.amount), 0) AS spent,
+        COALESCE(SUM(CASE WHEN t.date < @cutoff THEN t.amount END), 0) AS spentToDate,
+        COALESCE(SUM(CASE WHEN t.date >= @cutoff THEN t.amount END), 0) AS recordedAhead,
+        COALESCE(SUM(CASE WHEN t.date < @cutoff AND COALESCE(t.origin, 'manual') = 'manual' THEN t.amount END), 0) AS trendBase
+      FROM categories c
+      LEFT JOIN transactions t ON t.category_id = c.id AND t.date >= @start AND t.date < @end
+      WHERE c.is_active = 1 AND c.monthly_budget > 0
+      GROUP BY c.id
+      ORDER BY c.major_type, c.name
+    `).all({ cutoff, start, end: endExclusive });
+
+    // 반복거래 예정분. 따라잡기는 오늘까지만 거래를 만들므로 오늘 뒤 발생분은 아직 거래가 없다.
+    // 이미 발생 기록이 있는 날짜는 빼서 두 번 세지 않는다.
+    const ahead = new Map();
+    if (state !== 'past') {
+      const from = state === 'future' ? start : nextDay(today);
+      const to = `${month}-${String(lastDay).padStart(2, '0')}`;
+      const done = db.prepare('SELECT 1 FROM recurring_occurrences WHERE rule_id = ? AND occurred_on = ?');
+      const rules = db.prepare('SELECT * FROM recurring_rules WHERE is_active = 1 AND category_id IS NOT NULL').all();
+      for (const r of rules) {
+        if (from > to) break;
+        const dates = occurrencesBetween(r, from, to).filter((d) => !done.get(r.id, d));
+        if (!dates.length) continue;
+        ahead.set(r.category_id, (ahead.get(r.category_id) || 0) + dates.length * (Number(r.amount) || 0));
+      }
+    }
+
+    res.json({
+      month,
+      today,
+      state,
+      daysInMonth: lastDay,
+      elapsedDays,
+      data: rows.map((r) => ({ ...r, recurringAhead: ahead.get(r.id) || 0 })),
+    });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/top-merchants?from=&to=&limit= — 기간 지정 상위 가맹점(#740)
+//
+// 대시보드 topMerchants 와 같은 계산이다(지출 규칙 EXPENSE_ROW 적용). to 는 포함이다.
+router.get('/summary/top-merchants', (req, res) => {
+  try {
+    const period = resolvePeriod(req.query);
+    if (period.error) return res.status(400).json({ error: period.error });
+    if (!period.from || !period.to) return res.status(400).json({ error: '조회할 기간을 선택해 주세요.' });
+    const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 10, 1), 50);
+    res.json({ data: topMerchantsInRange(period.from, nextDay(period.to), limit) });
+  } catch (e) {
+    serverError(res, e, 'transactions');
+  }
+});
+
+// GET /api/transactions/summary/spending?from=&to=&category_id=&merchant=&payment_method_id=&group_by= (#745)
+//
+// 필터를 건 기간 지출 합계. 자연어 질의 툴(ft_spending_query)이 «외식에 이번 달 얼마» 를
+// 서버 합계로 답하려고 쓴다 — 목록을 받아 LLM 이 더하면 자릿수와 기준이 흔들린다.
+// 지출 기준은 다른 집계와 같다(EXPENSE_ROW, 수입 제외). to 는 포함이다.
+const SPENDING_GROUPS = {
+  none: null,
+  category: 'c.name',
+  merchant: "COALESCE(t.merchant, '')",
+  month: "strftime('%Y-%m', t.date)",
+};
+const SPENDING_GROUP_LIMIT = 100;
+
+router.get('/summary/spending', (req, res) => {
+  try {
+    const period = resolvePeriod(req.query);
+    if (period.error) return res.status(400).json({ error: period.error });
+    if (!period.from || !period.to) return res.status(400).json({ error: '조회할 기간을 선택해 주세요.' });
+    const groupBy = req.query.group_by || 'none';
+    if (!Object.prototype.hasOwnProperty.call(SPENDING_GROUPS, groupBy)) {
+      return res.status(400).json({ error: `group_by 는 ${Object.keys(SPENDING_GROUPS).join(', ')} 중 하나여야 합니다.` });
+    }
+    const { where, params } = buildTransactionFilters({
+      category_id: req.query.category_id,
+      payment_method_id: req.query.payment_method_id,
+      from: period.from,
+      to: period.to,
+    });
+    // merchant 는 여러 번 줄 수 있다(하나라도 맞으면 포함). 줄임말 하나가 서비스 이름과
+    // 운영사 법인명 두 가지로 저장되는 경우를 한 합계로 묶으려는 것이다.
+    const terms = [].concat(req.query.merchant || []).map(String).filter(Boolean);
+    const merchantSql = terms.length
+      ? ` AND (${terms.map(() => "t.merchant LIKE ? ESCAPE '\\'").join(' OR ')})`
+      : '';
+    params.push(...terms.map((m) => `%${escapeLike(m)}%`));
+    const base = `
+      FROM transactions t
+      JOIN categories c ON t.category_id = c.id
+      ${where}${merchantSql} AND c.major_type != '수입' AND ${EXPENSE_ROW}
+    `;
+    const sum = db.prepare(`SELECT COALESCE(SUM(t.amount), 0) AS total, COUNT(*) AS count ${base}`).get(...params);
+    const key = SPENDING_GROUPS[groupBy];
+    const groups = key
+      ? db.prepare(`
+          SELECT ${key} AS key, SUM(t.amount) AS total, COUNT(*) AS count
+          ${base}
+          GROUP BY key
+          ORDER BY ${groupBy === 'month' ? 'key' : 'total DESC'}
+          LIMIT ${SPENDING_GROUP_LIMIT}
+        `).all(...params)
+      : [];
+    res.json({ from: period.from, to: period.to, group_by: groupBy, total: sum.total, count: sum.count, groups });
   } catch (e) {
     serverError(res, e, 'transactions');
   }
