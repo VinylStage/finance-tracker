@@ -266,7 +266,21 @@ function reactivateRule(db, ruleId, { mode, startsOn, today: todayOpt } = {}) {
 // 지역 변수를 들여다보지 않도록 여기에 둔다.
 let lastSummary = { created: 0, skipped: 0, rules: 0, details: [], error: null };
 
+/**
+ * 아직 저장하지 않은 규칙을 만들면 따라잡기가 몇 건을 만들지 센다(#744). DB 를 모른다.
+ *
+ * 새 규칙은 last_run_on·처리한 달·발생 기록이 없으므로 `windowFor` 와
+ * `occurrencesBetween` 만으로 `runCatchup` 과 같은 답이 나온다. 판정을 따로 쓰면
+ * 프리뷰가 센 수와 실제로 생긴 수가 갈린다.
+ */
+function newRulePreview(rule, options = {}) {
+  const today = options.today || localToday();
+  const { from, to } = windowFor({ ...rule, last_run_on: null }, today);
+  const dates = (!from || !to || from > to) ? [] : occurrencesBetween(rule, from, to);
+  return { from, to, today, dates, count: dates.length, totalAmount: dates.length * (Number(rule.amount) || 0) };
+}
+
 function setLastCatchupSummary(summary) { lastSummary = summary; }
 function getLastCatchupSummary() { return { ...lastSummary }; }
 
-module.exports = { runCatchup, reactivationPreview, reactivateRule, REACTIVATE_MODES, windowFor, localToday, setLastCatchupSummary, getLastCatchupSummary };
+module.exports = { runCatchup, reactivationPreview, reactivateRule, newRulePreview, REACTIVATE_MODES, windowFor, localToday, setLastCatchupSummary, getLastCatchupSummary };

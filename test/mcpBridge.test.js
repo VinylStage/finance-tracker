@@ -118,7 +118,8 @@ describe('B. 쓰기 게이트', () => {
       assert.equal(t.annotations.readOnlyHint, !t.write, t.name);
     }
     assert.deepEqual(TOOLS.filter((t) => t.write).map((t) => t.name).sort(), [
-      'ft_create_transaction', 'ft_delete_transaction', 'ft_set_category_budget',
+      'ft_accept_recurring_suggestion', 'ft_categorize_apply', 'ft_create_transaction', 'ft_delete_transaction',
+      'ft_dismiss_anomaly', 'ft_dismiss_recurring_suggestion', 'ft_import_draft_commit', 'ft_set_category_budget',
       'ft_toggle_threshold_exclusion', 'ft_undo', 'ft_update_transaction',
     ]);
     // 지우는 툴은 destructiveHint 로 표시한다.
@@ -177,16 +178,17 @@ describe('C. 실제 앱과 붙여서', () => {
     if (server) server.stop();
   });
 
-  test('C-1. 읽기 툴 29개만 목록에 있다(쓰기 툴은 숨김)', async () => {
+  test('C-1. 읽기 툴 36개만 목록에 있다(쓰기 툴은 숨김)', async () => {
     const list = await mcp.client.listTools();
     assert.deepEqual(
       list.tools.map((t) => t.name).sort(),
       [
         'ft_budget_status', 'ft_budget_vs_actual', 'ft_card_benefits', 'ft_card_billing', 'ft_card_missed_benefit',
-        'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_category_breakdown',
+        'ft_card_threshold_transactions', 'ft_card_thresholds', 'ft_cashflow', 'ft_categorize_preview', 'ft_category_breakdown',
         'ft_compare_periods', 'ft_debt_interest_projection', 'ft_debts', 'ft_estimate_card_benefit',
-        'ft_installment_billing_estimate', 'ft_installments',
-        'ft_list_categories', 'ft_list_payment_methods', 'ft_list_undoable', 'ft_monthly_totals', 'ft_recommend_card',
+        'ft_import_draft_preview', 'ft_installment_billing_estimate', 'ft_installments',
+        'ft_list_anomalies', 'ft_list_categories', 'ft_list_payment_methods', 'ft_list_uncategorized', 'ft_list_undoable', 'ft_monthly_totals', 'ft_recommend_card',
+        'ft_recurring_due', 'ft_recurring_rules', 'ft_recurring_suggestions',
         'ft_resolve_category', 'ft_resolve_merchant', 'ft_resolve_period', 'ft_revolving', 'ft_savings',
         'ft_search_transactions', 'ft_spending_query', 'ft_status', 'ft_top_merchants',
       ],
@@ -1318,6 +1320,488 @@ describe('J. 예산 점검과 월말 추정(#750)', () => {
     }
     const bad = await api('GET', '/api/transactions/summary/budget-projection?month=2026-13');
     assert.equal(bad.status, 400);
+  });
+});
+
+describe('K. 미분류 가맹점 분류(#746)', () => {
+  const K_PORT = PORT + 8;
+  const K_BASE = `http://127.0.0.1:${K_PORT}`;
+  let server;
+  let mcp;
+  let uncat;
+  let food;
+  let household;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${K_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(name, args) {
+    const res = await mcp.client.callTool({ name, arguments: args });
+    return res;
+  }
+
+  function auditRows() {
+    const Database = require('better-sqlite3');
+    const db = new Database(server.dbPath, { readonly: true });
+    try { return db.prepare('SELECT COUNT(*) AS n FROM audit_log').get().n; } finally { db.close(); }
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: K_PORT });
+    try {
+      const made = await api('POST', '/api/categories', { major_type: '미분류', name: '미분류' });
+      assert.ok([200, 201].includes(made.status), made.text);
+      const cats = (await api('GET', '/api/categories')).body;
+      uncat = cats.find((c) => c.major_type === '미분류').id;
+      food = cats.find((c) => c.name === '식비').id;
+      household = cats.find((c) => c.name === '생활용품').id;
+      for (const [date, merchant, amount] of [
+        ['2026-02-01', '테스트K배달', 15000], ['2026-02-03', '테스트K배달', 25000], ['2026-02-04', '테스트K잡화', 7000],
+      ]) {
+        const tx = await api('POST', '/api/transactions', { date, amount, merchant, category_id: uncat, memo: '비밀 메모' });
+        assert.equal(tx.status, 201, tx.text);
+      }
+      mcp = await connect({ config: { baseUrl: K_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('K-1. 미분류를 가맹점별로 묶어 내고 메모는 싣지 않는다', async () => {
+    const res = await call('ft_list_uncategorized', {});
+    assert.ok(!res.isError, res.content[0].text);
+    const s = res.structuredContent;
+    assert.deepEqual(s.merchants.map((m) => [m.merchant, m.count, m.total.value]), [['테스트K배달', 2, 40000], ['테스트K잡화', 1, 7000]]);
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+    assert.ok(!res.content[0].text.includes('비밀'));
+  });
+
+  test('K-2. 미리보기는 감사 로그를 늘리지 않고, 적용은 작업 하나로 남아 실행취소 한 번에 돌아간다', async () => {
+    const assignments = [
+      { merchant: '테스트K배달', categoryId: food, remember: true },
+      { merchant: '테스트K잡화', categoryId: household },
+    ];
+    const before = auditRows();
+    const p = await call('ft_categorize_preview', { assignments });
+    assert.ok(!p.isError, p.content[0].text);
+    assert.equal(auditRows(), before);
+    assert.equal(p.structuredContent.count, 3);
+    assert.equal(p.structuredContent.amount.value, 47000);
+
+    const a = await call('ft_categorize_apply', { assignments, previewToken: p.structuredContent.previewToken });
+    assert.ok(!a.isError, a.content[0].text);
+    assert.equal(a.structuredContent.updated, 3);
+    assert.equal(a.structuredContent.remembered, 1);
+    const log = await api('GET', '/api/audit/log?actor=mcp&limit=50');
+    const ids = new Set(log.body.data.map((r) => r.action_id));
+    assert.deepEqual([...ids], [a.structuredContent.actionId]);
+
+    const undo = await api('POST', '/api/audit/undo', { action_id: a.structuredContent.actionId });
+    assert.equal(undo.status, 200, undo.text);
+    const left = await call('ft_list_uncategorized', {});
+    assert.equal(left.structuredContent.transactionCount, 3);
+  });
+
+  test('K-3. 미리보기 뒤 대상이 바뀌면 적용이 거부된다', async () => {
+    const assignments = [{ merchant: '테스트K잡화', categoryId: household }];
+    const p = await call('ft_categorize_preview', { assignments });
+    const tx = await api('POST', '/api/transactions', { date: '2026-02-05', amount: 1000, merchant: '테스트K잡화', category_id: uncat });
+    assert.equal(tx.status, 201, tx.text);
+    const a = await call('ft_categorize_apply', { assignments, previewToken: p.structuredContent.previewToken });
+    assert.equal(a.isError, true);
+    assert.match(a.content[0].text, /달라졌어요/);
+  });
+
+  test('K-4. 쓰기 플래그가 꺼져 있으면 적용 툴은 없고 미리보기는 있다', async () => {
+    const ro = await connect({ config: { baseUrl: K_BASE, writeEnabled: false } });
+    try {
+      const names = (await ro.client.listTools()).tools.map((t) => t.name);
+      assert.ok(names.includes('ft_categorize_preview'));
+      assert.ok(!names.includes('ft_categorize_apply'));
+    } finally {
+      await ro.close();
+    }
+  });
+});
+
+describe('L. 반복 거래·구독 툴(#744)', () => {
+  const L_PORT = PORT + 9;
+  const L_BASE = `http://127.0.0.1:${L_PORT}`;
+  let server;
+  let mcp;
+  let food;
+  let salary;
+  let saving;
+  let pm;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${L_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function call(name, args) {
+    const res = await mcp.client.callTool({ name, arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  function ymdMonthsAgo(n, day) {
+    const d = new Date();
+    d.setDate(1);
+    d.setMonth(d.getMonth() - n);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: L_PORT });
+    try {
+      const cats = (await api('GET', '/api/categories')).body;
+      food = cats.find((c) => c.name === '식비').id;
+      salary = cats.find((c) => c.name === '급여').id;
+      saving = cats.find((c) => c.name === '목돈저축').id;
+      const p = await api('POST', '/api/payment-methods', { name: '테스트L결제수단', type: '신용' });
+      assert.equal(p.status, 201, p.text);
+      pm = p.body.id;
+      // 오늘 시작하는 규칙(오늘 유효, 따라잡기가 거의 만들지 않음). 월 환산 규칙을 본다.
+      // 수입·저축 규칙은 지출 합에서 빠져야 한다.
+      for (const [merchant, amount, freq, extra, categoryId = food] of [
+        ['테스트L월구독', 12000, 'monthly', {}],
+        ['테스트L연회비', 120000, 'yearly', { month_of_year: 3 }],
+        ['테스트L일일', 1000, 'daily', {}],
+        ['테스트L월급', 2000000, 'monthly', {}, salary],
+        ['테스트L적금', 300000, 'monthly', {}, saving],
+        // 켜져 있지만 기간이 끝난 규칙. 합계에 들어가면 안 된다(#837).
+        ['테스트L끝난규칙', 50000, 'monthly', { starts_on: '2026-01-05', ends_on: '2026-01-31' }],
+      ]) {
+        const r = await api('POST', '/api/recurring-rules', {
+          category_id: categoryId, merchant, amount, day_of_month: 5, payment_method_id: pm,
+          freq, interval: 1, starts_on: ymdMonthsAgo(0, new Date().getDate()), memo: '비밀 메모', ...extra,
+        });
+        assert.equal(r.status, 201, r.text);
+      }
+      // 서로 다른 세 달에 같은 금액 — 반복 후보
+      for (const n of [3, 2, 1]) {
+        const tx = await api('POST', '/api/transactions', {
+          date: ymdMonthsAgo(n, 10), amount: 9900, merchant: '테스트L스트리밍', category_id: food, payment_method_id: pm,
+        });
+        assert.equal(tx.status, 201, tx.text);
+      }
+      mcp = await connect({ config: { baseUrl: L_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('L-1. 규칙마다 월 환산액을 내고 합을 준다. 메모는 싣지 않는다', async () => {
+    const s = await call('ft_recurring_rules', {});
+    const by = Object.fromEntries(s.rules.map((r) => [r.merchant, r.monthlyEquivalent.value]));
+    assert.equal(by['테스트L월구독'], 12000);
+    assert.equal(by['테스트L연회비'], 10000);
+    assert.equal(by['테스트L일일'], Math.round((1000 * 365) / 12));
+    const spending = 12000 + 10000 + Math.round((1000 * 365) / 12);
+    assert.equal(s.activeMonthly.spending.value, spending);
+    assert.equal(s.activeMonthly.income.value, 2000000);
+    assert.equal(s.activeMonthly.savings.value, 300000);
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(s.activeMonthly.byMajorType).map(([k, v]) => [k, v.value])),
+      { 변동필수: spending, 수입: 2000000, 저축: 300000 },
+    );
+    const ended = s.rules.find((r) => r.merchant === '테스트L끝난규칙');
+    assert.equal(ended.isActive, true);
+    assert.equal(ended.inEffect, false, '켜져 있어도 기간이 끝나면 합계에서 빠진다');
+    assert.equal(s.activeCount, 5);
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+  });
+
+  test('L-2. 후보는 고정 금액이면 recommended, 거절하면 다시 안 나온다', async () => {
+    const s = await call('ft_recurring_suggestions', {});
+    const c = s.candidates.find((x) => x.merchant === '테스트L스트리밍');
+    assert.ok(c, JSON.stringify(s.candidates));
+    assert.equal(c.recommended, true);
+    assert.equal(c.amount.value, 9900);
+    await call('ft_dismiss_recurring_suggestion', { merchant: '테스트L스트리밍' });
+    const after2 = await call('ft_recurring_suggestions', {});
+    assert.ok(!after2.candidates.some((x) => x.merchant === '테스트L스트리밍'));
+    assert.equal((await api('POST', '/api/recurring-rules/suggestions/restore', { merchant: '테스트L스트리밍' })).status, 200);
+  });
+
+  test('L-3. 등록은 기본 dryRun 이라 규칙을 만들지 않고, 만들 거래 수를 먼저 낸다', async () => {
+    const before = (await api('GET', '/api/recurring-rules?include_inactive=1')).body.length;
+    const args = { merchant: '테스트L스트리밍', amount: 9900, dayOfMonth: 1, categoryId: food, paymentMethodId: pm, startsOn: ymdMonthsAgo(2, 1) };
+    const d = await call('ft_accept_recurring_suggestion', args);
+    assert.equal(d.dryRun, true);
+    assert.equal(d.willCreate.count, 3);
+    assert.equal(d.willCreate.total.value, 29700);
+    assert.equal((await api('GET', '/api/recurring-rules?include_inactive=1')).body.length, before);
+  });
+
+  test('L-4. 프리뷰가 센 수와 실제 따라잡기가 만든 수가 같다', async () => {
+    const args = { merchant: '테스트L따라잡기', amount: 5000, dayOfMonth: 15, categoryId: food, paymentMethodId: pm, startsOn: ymdMonthsAgo(4, 1) };
+    const d = await call('ft_accept_recurring_suggestion', args);
+    const made = await call('ft_accept_recurring_suggestion', { ...args, dryRun: false });
+    assert.equal(made.dryRun, false);
+    assert.equal(made.willCreate.count, d.willCreate.count);
+    const run = await api('POST', '/api/recurring-rules/catchup/run', {});
+    assert.equal(run.status, 200, run.text);
+    const detail = run.body.details.find((x) => x.rule_id === made.ruleId);
+    assert.equal(detail ? detail.created : 0, d.willCreate.count);
+  });
+
+  test('L-5. 이번 달 미처리 규칙을 낸다', async () => {
+    const s = await call('ft_recurring_due', {});
+    assert.ok(s.rules.some((r) => r.merchant === '테스트L따라잡기'));
+    // 월급·적금 규칙이 지출 합에 섞이지 않는다.
+    const sum = (pred) => s.rules.filter(pred).reduce((t, r) => t + r.amount.value, 0);
+    assert.equal(s.totals.spending.value, sum((r) => r.majorType !== '수입' && r.majorType !== '저축'));
+    assert.equal(s.totals.income.value, sum((r) => r.majorType === '수입'));
+    assert.ok(s.rules.every((r) => r.majorType), '규칙마다 대분류가 붙는다');
+  });
+
+  test('L-7. 이름이 비슷한 규칙이 있으면 후보에 표시하고 권하지 않으며, 등록 미리보기에서도 알린다', async () => {
+    const r = await api('POST', '/api/recurring-rules', {
+      category_id: food, merchant: '테스트L스트리밍 (프리미엄)', amount: 9900, day_of_month: 10, payment_method_id: pm,
+      freq: 'monthly', interval: 1, starts_on: '2099-01-10',
+    });
+    assert.equal(r.status, 201, r.text);
+    const s = await call('ft_recurring_suggestions', {});
+    const c = s.candidates.find((x) => x.merchant === '테스트L스트리밍');
+    assert.deepEqual(c.similarRules, [{ ruleId: r.body.id, merchant: '테스트L스트리밍 (프리미엄)', isActive: true }]);
+    assert.equal(c.recommended, false);
+    const d = await call('ft_accept_recurring_suggestion', {
+      merchant: '테스트L스트리밍', amount: 9900, dayOfMonth: 10, categoryId: food, startsOn: '2099-01-10',
+    });
+    assert.equal(d.similarRules.length, 1);
+    assert.match(d.next, /비슷한 규칙/);
+  });
+
+  test('L-6. 쓰기 플래그가 꺼져 있으면 등록·거절 툴은 없다', async () => {
+    const ro = await connect({ config: { baseUrl: L_BASE, writeEnabled: false } });
+    try {
+      const names = (await ro.client.listTools()).tools.map((t) => t.name);
+      assert.ok(names.includes('ft_recurring_suggestions'));
+      assert.ok(!names.includes('ft_accept_recurring_suggestion'));
+      assert.ok(!names.includes('ft_dismiss_recurring_suggestion'));
+    } finally {
+      await ro.close();
+    }
+  });
+});
+
+describe('M. 영수증·명세서·문자 초안 입력(#748)', () => {
+  const M_PORT = PORT + 10;
+  const M_BASE = `http://127.0.0.1:${M_PORT}`;
+  let server;
+  let mcp;
+  const rows = [
+    { date: '2026-04-02', amount: 6000, merchant: '테스트M분식' },
+    { date: '2026-04-03', amount: 240000, merchant: '테스트M가전', installmentMonths: 3 },
+  ];
+
+  async function call(name, args) {
+    return mcp.client.callTool({ name, arguments: args });
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: M_PORT });
+    try {
+      mcp = await connect({ config: { baseUrl: M_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (server) server.stop();
+  });
+
+  test('M-1. 초안 스키마에 카드번호·승인번호·계좌번호 자리가 없다', () => {
+    for (const name of ['ft_import_draft_preview', 'ft_import_draft_commit']) {
+      const t = TOOLS.find((x) => x.name === name);
+      const item = t.inputSchema.properties.rows.items;
+      assert.equal(item.additionalProperties, false);
+      for (const k of Object.keys(item.properties)) assert.ok(!/card|approval|account/i.test(k), k);
+    }
+  });
+
+  test('M-2. 미리보기 → 저장, 할부 행은 저장 대상에서 빠지고 actor=mcp 로 남는다', async () => {
+    const p = await call('ft_import_draft_preview', { source: 'receipt', rows });
+    assert.ok(!p.isError, p.content[0].text);
+    assert.deepEqual(p.structuredContent.saveable, [0]);
+    assert.deepEqual(p.structuredContent.installments, [1]);
+    const c = await call('ft_import_draft_commit', { source: 'receipt', rows, include: [0], previewToken: p.structuredContent.previewToken });
+    assert.ok(!c.isError, c.content[0].text);
+    assert.equal(c.structuredContent.imported, 1);
+    const log = await (await fetch(`${M_BASE}/api/audit/log?actor=mcp&limit=50`)).json();
+    assert.ok(log.data.some((r) => r.action_id === c.structuredContent.actionId && r.table_name === 'transactions'));
+    const inst = await call('ft_import_draft_commit', { source: 'receipt', rows, include: [1], previewToken: p.structuredContent.previewToken });
+    assert.equal(inst.isError, true);
+  });
+
+  test('M-3. 쓰기 플래그가 꺼져 있으면 저장 툴은 없다', async () => {
+    const ro = await connect({ config: { baseUrl: M_BASE, writeEnabled: false } });
+    try {
+      const names = (await ro.client.listTools()).tools.map((t) => t.name);
+      assert.ok(names.includes('ft_import_draft_preview'));
+      assert.ok(!names.includes('ft_import_draft_commit'));
+    } finally {
+      await ro.close();
+    }
+  });
+});
+
+describe('N. 평소와 다른 결제(#749)', () => {
+  const N_PORT = PORT + 11;
+  const N_BASE = `http://127.0.0.1:${N_PORT}`;
+  let server;
+  let mcp;
+  let mcpWrite;
+  let food;
+
+  async function api(method, url, body) {
+    const res = await fetch(`${N_BASE}${url}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, text };
+  }
+
+  async function addTx(date, amount, merchant, extra = {}) {
+    const r = await api('POST', '/api/transactions', { date, amount, merchant, category_id: food, ...extra });
+    assert.equal(r.status, 201, r.text);
+    return r.body.id;
+  }
+
+  async function list(args = {}) {
+    const res = await mcp.client.callTool({ name: 'ft_list_anomalies', arguments: args });
+    assert.ok(!res.isError, res.content[0].text);
+    return res.structuredContent;
+  }
+
+  before(async () => {
+    server = await startTestServer({ port: N_PORT });
+    try {
+      food = (await api('GET', '/api/categories')).body.find((c) => c.name === '식비').id;
+      for (const d of ['2026-01-05', '2026-01-12', '2026-01-19', '2026-01-26']) await addTx(d, 9000, '테스트N국밥');
+      const spikeId = await addTx('2026-02-03', 45000, '테스트N국밥', { memo: '비밀 메모' });
+      await addTx('2026-02-10', 300000, '테스트N가전');
+      // 승인번호는 가져오기로만 들어온다. 겹치면 무결성 검사 표본에 그 번호가 실리므로
+      // 테스트 DB 에 직접 넣어 새지 않는지 본다.
+      const stationery = await addTx('2025-12-01', 1000, '테스트N문구');
+      const Database = require('better-sqlite3');
+      const raw = new Database(server.dbPath);
+      try {
+        raw.prepare('UPDATE transactions SET approval_number = ? WHERE id IN (?, ?)').run('87654321', spikeId, stationery);
+      } finally {
+        raw.close();
+      }
+      mcp = await connect({ config: { baseUrl: N_BASE, writeEnabled: false } });
+      mcpWrite = await connect({ config: { baseUrl: N_BASE, writeEnabled: true } });
+    } catch (e) {
+      server.stop();
+      throw e;
+    }
+  });
+
+  after(async () => {
+    if (mcp) await mcp.close();
+    if (mcpWrite) await mcpWrite.close();
+    if (server) server.stop();
+  });
+
+  test('N-1. 이상 결제를 근거와 함께 내고, 금액은 정수·문자열로 준다', async () => {
+    const s = await list({ from: '2026-02-01', to: '2026-02-28' });
+    assert.deepEqual(s.anomalies.map((a) => a.kind).sort(), ['amount_spike', 'new_merchant_large']);
+    const spike = s.anomalies.find((a) => a.kind === 'amount_spike');
+    assert.deepEqual(spike.evidence.median, { value: 9000, formatted: '9,000원' });
+    assert.equal(spike.evidence.ratio, 5);
+    assert.match(spike.explanation, /중앙값 9,000원/);
+    assert.equal(s.dismissedCount, 0);
+  });
+
+  test('N-2. 메모·승인번호를 내보내지 않는다', async () => {
+    const s = await list({ from: '2026-02-01' });
+    assert.equal(hasKeyDeep(s, 'memo'), false);
+    assert.equal(hasKeyDeep(s, 'approval_number'), false);
+    // 무결성 검사 표본에는 승인번호가 섞여 있어 이름·건수만 낸다.
+    assert.deepEqual(s.integrityIssues.find((i) => i.name === '중복 승인번호'), { name: '중복 승인번호', count: 1 });
+    for (const i of s.integrityIssues) assert.deepEqual(Object.keys(i).sort(), ['count', 'name']);
+    assert.ok(!JSON.stringify(s).includes('87654321'));
+  });
+
+  test('N-3. 할부 중복 후보·무결성 문제는 건수로 같이 주고, 끌 수 있다', async () => {
+    const s = await list({ from: '2026-02-01' });
+    assert.equal(s.installmentDuplicates.count, 0);
+    assert.deepEqual(s.installmentDuplicates.totalAmount, { value: 0, formatted: '0원' });
+    assert.ok(Array.isArray(s.integrityIssues));
+    const off = await list({ from: '2026-02-01', includeOtherChecks: false });
+    assert.equal('installmentDuplicates' in off, false);
+    assert.equal('integrityIssues' in off, false);
+  });
+
+  test('N-4. kinds 로 좁힌다', async () => {
+    const s = await list({ from: '2026-02-01', kinds: ['new_merchant_large'] });
+    assert.deepEqual(s.anomalies.map((a) => a.kind), ['new_merchant_large']);
+  });
+
+  test('N-5. 읽기 전용 연결에서는 «정상» 처리를 못 한다', async () => {
+    const res = await mcp.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: 'new_merchant_large', key: 'tx:1' },
+    });
+    assert.equal(res.isError, true);
+  });
+
+  test('N-6. «정상» 처리는 목록에서 빼고 mcp 로 감사 로그에 남으며, 되돌릴 수 있다', async () => {
+    const target = (await list({ from: '2026-02-01' })).anomalies.find((a) => a.kind === 'new_merchant_large');
+    const d = await mcpWrite.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: target.kind, key: target.key, reason: '테스트 정상' },
+    });
+    assert.ok(!d.isError, d.content[0].text);
+    assert.deepEqual(d.structuredContent, { kind: target.kind, key: target.key, dismissed: true, changed: true });
+
+    const after1 = await list({ from: '2026-02-01' });
+    assert.ok(!after1.anomalies.some((a) => a.key === target.key && a.kind === target.kind));
+    assert.equal(after1.dismissedCount, 1);
+    const shown = await list({ from: '2026-02-01', includeDismissed: true });
+    assert.equal(shown.anomalies.find((a) => a.key === target.key && a.kind === target.kind).dismissed, true);
+
+    const log = await api('GET', '/api/audit/log?actor=mcp');
+    const rows = log.body.data;
+    assert.ok(rows.some((r) => r.actor === 'mcp' && r.table_name === 'anomaly_dismissals'), JSON.stringify(log.body).slice(0, 300));
+
+    const r = await mcpWrite.client.callTool({
+      name: 'ft_dismiss_anomaly', arguments: { kind: target.kind, key: target.key, restore: true },
+    });
+    assert.equal(r.structuredContent.changed, true);
+    const after2 = await list({ from: '2026-02-01' });
+    assert.ok(after2.anomalies.some((a) => a.key === target.key && a.kind === target.kind));
   });
 });
 
