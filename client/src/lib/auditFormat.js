@@ -99,7 +99,7 @@ export const OP_LABELS = {
 };
 
 export const ACTOR_LABELS = {
-  user: '내 작업', system: '자동 처리', import: '불러오기',
+  user: '내 작업', mcp: 'AI(MCP)', system: '자동 처리', import: '불러오기',
 };
 
 // 작업 이름을 만든다.
