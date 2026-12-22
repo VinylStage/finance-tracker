@@ -2,14 +2,16 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db/init');
-const { asInt, missingFields, numericBody } = require('../utils/validate');
+const { asInt, missingFields, numericBody, requireIdParam } = require('../utils/validate');
+// :id 형식은 한 곳에서 본다(#734).
+router.param('id', requireIdParam);
 const { isRealDate } = require('../utils/period');
-const { pad2, localYearMonth } = require('../utils/date');
+const { pad2, localYearMonth, monthBounds } = require('../utils/date');
 const { serverError, errMsg } = require('../utils/errors');
 const { PAYMENT_STYLES, RECURRING_FREQS } = require('../constants');
 const {
   getLastCatchupSummary, setLastCatchupSummary, runCatchup, localToday,
-  reactivationPreview, reactivateRule,
+  reactivationPreview, reactivateRule, newRulePreview,
 } = require('../services/recurringCatchup');
 const { detectRecurringCandidates } = require('../services/recurrenceDetect');
 
@@ -100,6 +102,22 @@ function validateRuleBody(body) {
     if (m === null || m < 1 || m > 12) return 'month_of_year must be an integer between 1 and 12';
   }
   return null;
+}
+
+// 시작일 하한(#679). 오늘에서 10년 전보다 과거는 오타로 본다 — 「2016」 을 「1916」 으로
+// 치면 따라잡기가 거래 1,202건을 만든다. **새로 정해지는 시작일만** 본다: 수정 화면은
+// 기존 시작일도 본문에 실어 보내므로, 기존 값과 같으면 오래된 규칙도 그대로 고칠 수 있어야 한다.
+const STARTS_ON_YEARS_BACK = 10;
+function earliestStartsOn(today = localToday()) {
+  const y = Number(today.slice(0, 4)) - STARTS_ON_YEARS_BACK;
+  const md = today.slice(5) === '02-29' ? '02-28' : today.slice(5);
+  return `${y}-${md}`;
+}
+function startsOnFloorError(reqBody, body, existing = null) {
+  if (!('starts_on' in (reqBody || {}))) return null;
+  if (existing && body.starts_on === existing.starts_on) return null;
+  const floor = earliestStartsOn();
+  return body.starts_on < floor ? `starts_on must not be earlier than ${floor} (${STARTS_ON_YEARS_BACK} years ago)` : null;
 }
 
 // 규칙 행에 쓸 값으로 정리한다. INSERT 와 UPDATE 가 같은 정리를 쓰게 한다 —
@@ -273,6 +291,23 @@ router.post('/catchup/run', (req, res) => {
   }
 });
 
+// POST /api/recurring-rules/preview — 이 규칙을 만들면 따라잡기가 몇 건을 만드나(#744).
+//
+// **DB 를 바꾸지 않는다.** 시작일이 과거면 다음 따라잡기가 그 사이를 전부 채운다.
+// 만들기 전에 그 수를 보여 주기 위한 것이다. 검사는 만들 때와 같은 함수를 쓴다.
+// '/:id' 형태보다 앞에 둔다.
+router.post('/preview', (req, res) => {
+  try {
+    const body = normalizeRuleBody(req.body || {});
+    const err = validateRuleBody(body);
+    if (err) return res.status(400).json({ error: err });
+    const c = ruleColumns(body);
+    res.json({ rule: { ...c, memo: undefined }, ...newRulePreview(c) });
+  } catch (e) {
+    serverError(res, e, 'recurringRules');
+  }
+});
+
 router.get('/', (req, res) => {
   try {
     const includeInactive = req.query.include_inactive;
@@ -291,21 +326,27 @@ router.get('/', (req, res) => {
 });
 
 // GET /api/recurring-rules/due?month=YYYY-MM — 이번 달(기본값) 확인 대상 목록
+//
+// 그 달에 유효한 규칙만 낸다(#837). 규칙을 «10월까지 / 12월부터» 처럼 기간으로 나눠 두면
+// 끝난 규칙과 새 규칙이 둘 다 켜져 있는데, 둘 다 내면 같은 고정비가 두 번 보인다.
 router.get('/due', (req, res) => {
   try {
     const yearMonth = req.query.month || localYearMonth();
     if (!isRealMonth(yearMonth)) return res.status(400).json({ error: '월 형식이 올바르지 않습니다. 2026-07 처럼 입력해 주세요.' });
+    const [start, endExclusive] = monthBounds(yearMonth);
     const rows = db.prepare(`
       SELECT r.*, c.name AS category_name, p.name AS payment_method_name
       FROM recurring_rules r
       LEFT JOIN categories c ON r.category_id = c.id
       LEFT JOIN payment_methods p ON r.payment_method_id = p.id
       WHERE r.is_active = 1
+        AND (r.starts_on IS NULL OR r.starts_on < @endExclusive)
+        AND (r.ends_on IS NULL OR r.ends_on >= @start)
         AND NOT EXISTS (
-          SELECT 1 FROM recurring_rule_months m WHERE m.rule_id = r.id AND m.year_month = ?
+          SELECT 1 FROM recurring_rule_months m WHERE m.rule_id = r.id AND m.year_month = @yearMonth
         )
       ORDER BY r.day_of_month, r.merchant
-    `).all(yearMonth);
+    `).all({ yearMonth, start, endExclusive });
     res.json({ month: yearMonth, data: rows });
   } catch (e) {
     serverError(res, e, 'recurringRules');
@@ -316,7 +357,7 @@ router.get('/due', (req, res) => {
 router.post('/', (req, res) => {
   try {
     const body = normalizeRuleBody(req.body);
-    const err = validateRuleBody(body);
+    const err = validateRuleBody(body) || startsOnFloorError(req.body, body);
     if (err) return res.status(400).json({ error: err });
     const c = ruleColumns(body);
     const result = db.prepare(`
@@ -339,7 +380,7 @@ router.put('/:id', numericBody(['is_active']), (req, res) => {
     if (!existing) return res.status(404).json({ error: '찾는 반복 거래 규칙이 없습니다. 이미 삭제됐을 수 있어요.' });
 
     const body = normalizeRuleBody(req.body, existing);
-    const err = validateRuleBody(body);
+    const err = validateRuleBody(body) || startsOnFloorError(req.body, body, existing);
     if (err) return res.status(400).json({ error: err });
     const c = ruleColumns(body);
     const result = db.prepare(`
@@ -358,11 +399,54 @@ router.put('/:id', numericBody(['is_active']), (req, res) => {
 });
 
 // DELETE /api/recurring-rules/:id — 다른 관리 화면(카테고리/결제수단)과 동일하게 소프트 삭제
+// 규칙이 따라잡기로 만든 거래(#681). 확인 버튼으로 만든 거래(origin=manual)는 사용자가
+// 하나씩 확정한 것이라 넣지 않는다 — 지울지 묻는 대상은 «규칙이 알아서 만든 것» 뿐이다.
+function generatedTransactions(ruleId) {
+  return db.prepare(`
+    SELECT id, amount FROM transactions
+    WHERE origin = 'recurring' AND origin_ref_table = 'recurring_rules' AND origin_ref_id = ?
+  `).all(ruleId);
+}
+
+// GET /api/recurring-rules/:id/delete-preview — 끄기 전에 「만든 거래 N건도 지울까요」 를
+// 물을 수 있게 건수와 합계를 준다(#681, ADR 0008 프리뷰 → 확인).
+router.get('/:id/delete-preview', (req, res) => {
+  try {
+    const rule = db.prepare('SELECT id FROM recurring_rules WHERE id=?').get(req.params.id);
+    if (!rule) return res.status(404).json({ error: '찾는 반복 거래 규칙이 없습니다. 이미 삭제됐을 수 있어요.' });
+    const rows = generatedTransactions(rule.id);
+    res.json({
+      rule_id: rule.id,
+      generated_count: rows.length,
+      generated_total: rows.reduce((sum, r) => sum + r.amount, 0),
+    });
+  } catch (e) {
+    serverError(res, e, 'recurringRules');
+  }
+});
+
+// DELETE /api/recurring-rules/:id?withTransactions=1
+//
+// 규칙은 지우지 않고 끈다(is_active=0). withTransactions 를 주면 그 규칙이 따라잡기로
+// 만든 거래도 함께 지운다(#681) — 예전에는 규칙을 꺼도 거래가 남았고 지울 길이 없었다.
+// recurring_occurrences 의 발생 기록은 남기고 연결만 끊는다(거래 단건 삭제와 같은 규칙).
 router.delete('/:id', (req, res) => {
   try {
-    const result = db.prepare('UPDATE recurring_rules SET is_active=0 WHERE id=?').run(req.params.id);
-    if (result.changes === 0) return res.status(404).json({ error: '찾는 반복 거래 규칙이 없습니다. 이미 삭제됐을 수 있어요.' });
-    res.json({ ok: true });
+    const withTransactions = req.query.withTransactions === '1' || req.query.withTransactions === 'true';
+    const out = db.transaction(() => {
+      const result = db.prepare('UPDATE recurring_rules SET is_active=0 WHERE id=?').run(req.params.id);
+      if (result.changes === 0) return null;
+      if (!withTransactions) return { deleted: 0 };
+      const ids = generatedTransactions(Number(req.params.id)).map((r) => r.id);
+      if (ids.length) {
+        const ph = ids.map(() => '?').join(',');
+        db.prepare(`UPDATE recurring_occurrences SET transaction_id = NULL WHERE transaction_id IN (${ph})`).run(...ids);
+        db.prepare(`DELETE FROM transactions WHERE id IN (${ph})`).run(...ids);
+      }
+      return { deleted: ids.length };
+    })();
+    if (!out) return res.status(404).json({ error: '찾는 반복 거래 규칙이 없습니다. 이미 삭제됐을 수 있어요.' });
+    res.json({ ok: true, deleted_transactions: out.deleted });
   } catch (e) {
     serverError(res, e, 'recurringRules');
   }

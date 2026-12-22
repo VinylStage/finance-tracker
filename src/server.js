@@ -42,10 +42,10 @@ app.use('/api/recurring-rules', require('./routes/recurringRules'));
 app.use('/api/export',       require('./routes/export'));
 app.use('/api/data',         require('./routes/data'));
 app.use('/api/settings',     require('./routes/settings'));
-app.use('/api/exchange',     require('./routes/exchange'));
 app.use('/api/stocks',       require('./routes/stocks'));
 app.use('/api/csv-import',   require('./routes/csvImport'));
 app.use('/api/card-import',  require('./routes/cardImport'));
+app.use('/api/banksalad-import', require('./routes/banksaladImport'));
 app.use('/api/guide',        require('./routes/guide'));
 app.use('/api/card-policies', require('./routes/cardPolicies'));
 app.use('/api/audit',        require('./routes/audit'));
@@ -55,6 +55,9 @@ app.use('/api/card-strategy', require('./routes/cardStrategy'));
 app.use('/api/card-overseas', require('./routes/cardOverseas'));
 app.use('/api/data-integrity', require('./routes/dataIntegrity'));
 app.use('/api/advisor',      require('./routes/advisor'));
+app.use('/api/draft-import', require('./routes/draftImport'));
+app.use('/api/merchant-categories', require('./routes/merchantCategories'));
+app.use('/api/anomalies',    require('./routes/anomalies'));
 
 // 감사로그 정리(#367). 기동 시 1회, **catch-up 보다 먼저** 돈다.
 //

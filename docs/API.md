@@ -1,5 +1,10 @@
 # API 문서
 
+## 공통 규칙
+
+- **경로의 `:id`** (#734): 비카드 라우터(categories · payment-methods · installments · revolving · debts · savings · recurring-rules · transactions)는 `:id`(debts 는 `:repaymentId` 도)가 1 이상의 정수가 아니면 **400** `{ "error": "id 는 1 이상의 정수여야 합니다." }`. 형식이 맞는데 없는 자원은 **404**. 카드 계열 라우터는 M8 소유라 아직 이 규칙 밖이다
+- **목록의 `limit` · `offset`** (`/api/transactions`, `/api/audit/log`): 정수가 아니면 **400** `{ "error": "limit·offset 은 정수여야 합니다." }`(예전에는 `12abc` 를 12 로 읽었다). 범위는 잘라 주고, `limit=0` 은 기본값이다
+
 ## cashflow.js
 
 ### GET /api/cashflow
@@ -1344,7 +1349,8 @@
     "topMerchants": [
       {
         "merchant": string,
-        "total": number
+        "total": number,
+        "count": number
       }
     ]
   }
@@ -1371,6 +1377,119 @@
   ```
 - **에러 케이스**:
   - 400: `from`, `to` 파라미터 없음
+  - 500: DB 오류
+
+### GET /summary/budget-status
+- **Method**: GET
+- **Path**: `/api/transactions/summary/budget-status`
+- **요청 파라미터**:
+  - `month`: 조회할 달 (YYYY-MM, 선택. 없으면 이번 달)
+- **응답 스키마**: 대시보드 `budgets` 와 같은 계산이다(예산이 있는 활성 카테고리, 그 달 그 카테고리 거래 합)
+  ```json
+  {
+    "month": "YYYY-MM",
+    "data": [
+      {
+        "name": string,
+        "major_type": string,
+        "monthly_budget": number,
+        "spent": number
+      }
+    ]
+  }
+  ```
+- **에러 케이스**:
+  - 400: `month` 형식 오류
+  - 500: DB 오류
+
+### GET /summary/budget-projection
+- **Method**: GET
+- **Path**: `/api/transactions/summary/budget-projection`
+- **요청 파라미터**:
+  - `month`: 조회할 달 (YYYY-MM, 선택. 없으면 이번 달)
+- **응답 스키마**: 예산이 있는 활성 카테고리마다 월말 추정의 재료를 나눠서 준다(#750). 추정·판정은 호출부가 한다
+  ```json
+  {
+    "month": "YYYY-MM",
+    "today": "YYYY-MM-DD",
+    "state": "past | current | future",
+    "daysInMonth": number,
+    "elapsedDays": number,
+    "data": [
+      {
+        "id": number,
+        "name": string,
+        "major_type": string,
+        "monthly_budget": number,
+        "spent": number,
+        "spentToDate": number,
+        "recordedAhead": number,
+        "recurringAhead": number,
+        "trendBase": number
+      }
+    ]
+  }
+  ```
+  - `spent` 는 `budget-status` 와 같은 값(그 달 전체)이고 `spentToDate + recordedAhead` 와 같다
+  - `recordedAhead`: 오늘 뒤 날짜로 이미 기록된 거래. 할부 회차는 늘 «할부회차금» 분류라 다른 분류에서는 대개 0
+  - `recurringAhead`: 오늘 뒤 반복거래 발생분 중 아직 거래가 없는 것의 합
+  - `trendBase`: 오늘까지 직접 입력·임포트(`origin='manual'`) 거래만. 파생·반복 거래는 빠진다
+- **에러 케이스**:
+  - 400: `month` 형식 오류
+  - 500: DB 오류
+
+### GET /summary/top-merchants
+- **Method**: GET
+- **Path**: `/api/transactions/summary/top-merchants`
+- **요청 파라미터**:
+  - `from`: 시작 날짜 (YYYY-MM-DD)
+  - `to`: 종료 날짜 (YYYY-MM-DD, 포함)
+  - `limit`: 개수 (기본 10, 최대 50)
+- **응답 스키마**: 대시보드 `topMerchants` 와 같은 계산이다(할부·리볼빙·부채이자 파생 거래 제외)
+  ```json
+  {
+    "data": [
+      {
+        "merchant": string,
+        "total": number,
+        "count": number
+      }
+    ]
+  }
+  ```
+- **에러 케이스**:
+  - 400: `from`, `to` 없음 또는 형식 오류
+  - 500: DB 오류
+
+### GET /summary/spending
+- **Method**: GET
+- **Path**: `/api/transactions/summary/spending`
+- **요청 파라미터**:
+  - `from`: 시작 날짜 (YYYY-MM-DD)
+  - `to`: 종료 날짜 (YYYY-MM-DD, 포함)
+  - `category_id`: 카테고리 id (쉼표로 여러 개)
+  - `merchant`: 가맹점 이름 일부. 여러 번 주면 하나라도 맞는 결제를 센다
+  - `payment_method_id`: 결제수단 id
+  - `group_by`: `none`(기본) · `category` · `merchant` · `month`
+- **응답 스키마**: 지출만 센다(수입 제외, 할부·리볼빙·부채이자 파생 거래 제외). `groups` 는 최대 100개, `month` 는 달 오름차순, 나머지는 합계 내림차순
+  ```json
+  {
+    "from": string,
+    "to": string,
+    "group_by": string,
+    "total": number,
+    "count": number,
+    "groups": [
+      {
+        "key": string,
+        "total": number,
+        "count": number
+      }
+    ]
+  }
+  ```
+- **에러 케이스**:
+  - 400: `from`, `to` 없음 또는 형식 오류, 모르는 `group_by`
   - 500: DB 오류
 
 ### GET /suggest/category
@@ -1438,7 +1557,7 @@
 
 ### GET /api/audit/log
 - **요청 파라미터**:
-  - `actor` (query, optional): `user` / `system` / `import` / `all`
+  - `actor` (query, optional): `user` / `mcp` / `system` / `import` / `all`
   - `limit` / `offset` (query, optional)
 - **응답 스키마**: `{ "data": [ audit_log 행 ], "total": "number" }`
 - **비고**: 화면 기본값은 `user` 다. 조회마다 도는 시스템 스윕(#205)을 섞으면 목록을
@@ -1634,6 +1753,22 @@
 - **비고**: 모르는 `mode` 나 형식이 어긋난 `startsOn` 은 400. 「프리뷰 → 확인 → 실행」
   에서 실행 쪽이고, 프리뷰는 위 엔드포인트다.
 
+### GET /api/recurring-rules/:id/delete-preview
+- **동작**: 규칙을 끄기 전에, 그 규칙이 따라잡기로 만든 거래(`origin='recurring'`, `origin_ref_table='recurring_rules'`)의 건수·합계를 준다(#681). 확인 버튼으로 만든 거래(origin=manual)는 사용자가 확정한 것이라 세지 않는다
+- **응답**: `{ rule_id, generated_count, generated_total }` · 404 없는 규칙
+
+### DELETE /api/recurring-rules/:id
+- **Query**: `withTransactions=1`(선택)
+- **동작**: 규칙을 지우지 않고 끈다(`is_active=0`). `withTransactions=1` 이면 그 규칙이 따라잡기로 만든 거래도 함께 지운다. `recurring_occurrences` 의 발생 기록은 남기고 연결만 끊는다
+- **응답**: `{ ok: true, deleted_transactions }` · 404 없는 규칙
+
+### POST /api/recurring-rules/preview
+이 규칙을 **만들면** 따라잡기가 몇 건을 만드는지 센다(#744). **DB 를 바꾸지 않는다.**
+
+- **Body**: `POST /api/recurring-rules` 와 같다(같은 정규화·검사 함수)
+- **응답**: `{ rule: {category_id, merchant, amount, day_of_month, payment_method_id, payment_style, freq, interval, starts_on, ends_on, month_of_year}, from, to, today, dates: string[], count, totalAmount }`
+- **비고**: 새 규칙은 처리한 달·발생 기록이 없으므로 `windowFor`·`occurrencesBetween` 만으로 `runCatchup` 과 같은 수가 나온다(`newRulePreview`). 시작일이 미래면 `count` 0. 오류는 생성과 같은 400
+
 ### GET /api/recurring-rules/due
 이번 달(기본값) 아직 처리하지 않은 규칙 목록. 대시보드의 "이번 달 반복 거래 확인" 이
 쓴다.
@@ -1642,11 +1777,13 @@
 - **응답 스키마**: `{ "month": "string", "data": [ recurring_rules 행 + category_name, payment_method_name ] }`
 - **비고**: 따라잡기(#279)가 자동으로 만드는 것과 별개다. 이쪽은 사용자가 확인하고
   `confirm` / `skip` 을 누르는 흐름이다.
+- **대상**: 켜진 규칙 중 그 달에 유효한 것만(`starts_on` < 다음 달 1일, `ends_on` 이 없거나 ≥ 그 달 1일). 기간이 끝났거나 아직 시작 안 한 규칙은 켜져 있어도 빠진다(#837). 기준은 «그 달에 걸치는가» 라서, 그 달 중순에 시작하는 규칙은 들어간다. MCP `ft_recurring_rules` 의 `activeCount` 는 «오늘 유효한가» 로 세므로 두 수가 다를 수 있다
 
 ### POST / PUT /api/recurring-rules — 늘어난 필드
 - `freq` (optional, default `monthly`): `daily` / `monthly` / `yearly`
 - `interval` (optional, default 1): 1 이상
 - `starts_on` (optional): `YYYY-MM-DD`. **생략하면 새 규칙은 오늘, 수정은 기존 값**
+  - **하한(#679)**: 오늘 기준 10년 전보다 과거면 400(`starts_on must not be earlier than <날짜> (10 years ago)`). 수정에서는 기존 값과 다를 때만 검사한다
 - `ends_on` (optional): `YYYY-MM-DD` 또는 null(무기한). `starts_on` 보다 빠르면 400
 - `month_of_year` (optional): 1~12. `freq='yearly'` 에서만 의미가 있다
 - `day_of_month`: `monthly`/`yearly` 면 required. `daily` 면 생략 가능하고 `starts_on` 의 일자로 채운다
@@ -1658,10 +1795,81 @@
   `starts_on` 을 API 에서 선택으로 둔 이유는 생략한 기존 호출을 400 으로 만들면 이미
   있는 경로가 깨지기 때문이다. 화면은 필수로 받는다.
 
+## banksaladImport.js
+
+뱅크샐러드 「가계부 내역」 엑셀의 **지출**(카드, 매핑한 간편결제 등)을 거래로 넣는다(#816, #818, #820). 판정은
+`services/banksaladImport` 가 하고, 미리보기와 실행이 같은 계획(`planImport`)을 쓴다.
+쓰기는 한 트랜잭션이고 `actor` 는 `import` 다(#298).
+
+뱅크샐러드 형식에는 승인번호와 할부 정보가 없어 카드 임포트와 판정이 다르다.
+
+- `타입=지출` 행만 읽는다. 수입·이체는 개수만 센다(`otherTypeRows`). 금액 0 행도 개수만 센다(`zeroAmountRows`).
+- 아래 판정은 **앱 결제수단 단위**로 한다. 뱅크샐러드 결제수단 여러 개가 한 결제수단으로 모이면
+  할부·기존 거래를 함께 쓴다. 건수는 원래 뱅크샐러드 결제수단별로 센다.
+- 결제수단 → `payment_methods`: 이름이 `○○카드` 인 결제수단에서 `○○` 를 키워드로 삼아,
+  `카드` 가 들어간 뱅크샐러드 결제수단 이름에 **하나만** 들어 있으면 붙인다. `신용카드`·`체크카드`
+  (기본 분류값)는 키워드가 되지 않는다. 못 붙인 것은 넣지 않고 `unmapped` 로 알린다.
+- 덮어쓰기: DB 옆 `banksalad-mapping.json`(기본 `data/`, gitignore 대상. 경로는 `BANKSALAD_MAPPING_PATH`
+  로 바꿀 수 있다). `{ "paymentMethods": { "<뱅크샐러드 결제수단>": "<결제수단 이름>" | null },
+  "categories": { "<대분류>/<소분류>" | "<대분류>": { "major_type", "name" } },
+  "exclude": [{ "date": "YYYY-MM-DD", "amount": <파일 금액 그대로, 정수·부호 포함>, "method"?: "<뱅크샐러드 결제수단>",
+  "merchant"?: "<내용>" }] }`. `null` 은 넣지 않음. 개인 카드 이름이 들어가므로 저장소에 두지 않는다.
+- 제외 목록(#820): `exclude` 항목 하나가 맞는 행 하나를 넣지 않는다(`excluded`). 부분 취소된 할부(매달 원래
+  회차 청구 + 환급), 할부 전환(총액이 원 결제와 다름)처럼 규칙으로 맞출 수 없는 행을 위한 것이다. 환불
+  짝짓기보다 먼저 적용한다. 가져올 대상 행 중 어디에도 안 맞은 항목은 `excludeUnmatched` 로 돌려준다.
+  형식이 틀린 항목이 있으면 400 — 조용히 무시하면 빼려던 행이 들어간다.
+- 기준일은 두지 않는다(#818). 앱 기록이 띄엄띄엄이라 「마지막 입력일 이후만」 으로 자르면 그 앞의
+  빈 기간이 채워지지 않는다. 범위를 줄이려면 `since` 를 쓴다(`before_since`).
+- 환불(지출인데 양수 금액)은 같은 파일의 앞선 같은 금액 결제(같은 결제수단 우선, 없으면 다른
+  결제수단)와 짝지어 둘 다 넣지 않는다(`refund_pair`). 짝이 없으면 앱에 있는 같은 결제수단·금액의
+  결제(90일 안)를 찾아 있으면 음수로 넣고, 없으면 넣지 않고 `unpairedRefunds` 로 돌려준다
+  (`refund_unpaired`). 캐시백·부분 취소를 지출 감소로 넣지 않기 위해서다.
+- 할부: 등록된 할부와 (결제수단, 구매일, 총액)이 맞거나, (결제수단, 월 청구액)이 맞고 날짜가 구매월~
+  마지막 청구월 안이면(할부 하나당 달마다 한 번) `installment`. 카드가 아닌 결제수단의 행은 자기 결제수단
+  할부에 더해 **카드 결제수단에 등록된 할부**도 같은 규칙으로 본다(#820). 간편결제로 산 카드 할부는 회차가
+  간편결제 쪽 행으로 찍히기 때문이다. 할부 한 건의 달별 회차는 결제수단과 상관없이 한 번만 쓴다.
+  카드 결제수단의 행은 다른 카드의 할부와 맞추지 않는다.
+- 기존 거래: 같은 결제수단·금액이고 날짜가 ±1일(반복 규칙 거래는 ±3일) 안이면 그 거래 하나를 쓰고
+  건너뛴다(`duplicate` / `recurring`). 기존 거래 하나는 한 행에만 쓰인다.
+- 카드가 아닌 결제수단(유형이 `신용`·`체크` 가 아닌 것, 예: 간편결제를 `현금성 결제` 로 매핑)의 행은
+  같은 날·같은 금액의 카드 결제가 파일이나 앱에 있으면 넣지 않는다(`paid_by_card`). 간편결제와 연결
+  카드에 같은 돈이 두 줄로 나오기 때문이다.
+- 분류: 덮어쓰기 → 소분류·대분류와 이름이 같은 카테고리가 하나뿐이면 그것 → 없으면 `미분류`.
+  뱅크샐러드 분류는 메모(`뱅크샐러드: 대분류>소분류`)에 남긴다. 결제방식은 `일시불`.
+
+### POST /api/banksalad-import
+- **요청**: `multipart/form-data`, 필드 `file` (`.xlsx`/`.xls`, 10MB)
+- **요청 파라미터**: `preview` (query) — `true` 면 DB 를 바꾸지 않는다. `since` (query, `YYYY-MM-DD`) — 이전 행은 넣지 않는다
+- **응답 스키마**:
+  ```
+  {
+    "preview": "boolean", "since": "YYYY-MM-DD | null",
+    "imported": "number (실행일 때만)",
+    "expenseRows": "number", "otherTypeRows": "number", "zeroAmountRows": "number",
+    "invalid": [{ "line": "number", "reason": "날짜 | 금액 | 결제수단" }],
+    "methods": [{ "method": "string", "paymentMethod": "string", "paymentMethodId": "number",
+                  "paymentMethodType": "string", "mapping": "keyword | override",
+                  "rows": "number", "new": "number", "newAmount": "number", "refunds": "number",
+                  "skipped": { "before_since", "excluded", "refund_pair", "refund_unpaired", "installment",
+                               "recurring", "duplicate", "paid_by_card" } }],
+    "unmapped": [{ "method": "string", "rows": "number",
+                   "reason": "not_card | no_match | ambiguous | excluded | override_not_found" }],
+    "unpairedRefunds": [{ "method", "date", "amount": "음수", "merchant" }],
+    "excludeUnmatched": [{ "index": "number (0부터)", "date", "amount", "method?", "merchant?" }],
+    "totals": { "new": "number", "newAmount": "number", "categorized": "number",
+                "byMonth": { "YYYY-MM": { "count": "number", "amount": "number" } } }
+  }
+  ```
+- **비고**: 시트 `가계부 내역` 이 없거나 열 제목(날짜·타입·금액·결제수단)을 못 찾으면 400.
+  매핑 파일이 JSON 이 아니거나 `exclude` 형식이 틀리면 400, `since` 형식이 틀려도 400. `invalid` 에는 가맹점명을 넣지 않는다.
+
 ## cardImport.js
 
 카드사 이용내역 엑셀을 거래로 넣는다(#34, #102). 파싱은 `services/cardImport` 가 하고
 카드사 판별도 그쪽이다 — 이 라우트는 업로드·미리보기 분기·집계만 한다.
+
+지원 카드사는 농협·롯데·삼성·하나·현대·신한이다. 신한은 전용 파서 없이 공통 임포트
+엔진 프로파일 `config/import-profiles/shinhan.export.v1.json` 으로 읽는다(#813).
 
 **한 파일이 실패해도 나머지는 계속 처리한다.** 실패를 예외로 올리면 30개 중 하나가
 깨졌을 때 전부 헛수고가 된다. 파일별 결과에 `ok: false` 로 담고 사유를 함께 준다.
@@ -1696,7 +1904,7 @@
 
 ## csvImport.js
 
-신한카드는 엑셀 내보내기를 지원하지 않아 CSV 본문을 텍스트로 받는다. 그래서 엑셀
+신한카드 CSV 본문을 텍스트로 받는다. 신한 엑셀은 이제 `/api/card-import` 로 들어온다(#813) — CSV 는 승인번호·할부 구분이 없어 모두 일시불로 저장되므로, 엑셀이 없을 때의 대안으로 남긴다. 그래서 엑셀
 경로(`/api/card-import`)와 달리 `multipart` 가 아니라 JSON 본문이다.
 
 ### POST /api/csv-import
@@ -1876,15 +2084,6 @@
     사람이 손으로 세운 것일 수 있고, 기계가 내리면 사람 판단을 지운다.
   - 감사 라벨 `해외결제 표시 채우기 N건` 으로 묶여 되돌리기가 된다(#298).
 
-## exchange.js
-
-한국수출입은행(EXIM) 환율. 외화 자산을 원화로 환산해 보여주는 데 쓴다.
-
-### GET /api/exchange
-- **응답 스키마**: `services/eximService.getExchangeRates()` 결과 그대로
-- **비고**: 외부 API 라 실패가 정상 경로에 있다. 실패는 500 으로 떨어지며 내부 메시지는
-  숨기고 서버 로그에만 남긴다.
-
 ## stocks.js
 
 한국투자증권(KIS) 주가 조회. **기본적으로 꺼져 있다**(#150) — 계좌 개설 전이라
@@ -1932,3 +2131,68 @@
 - **Body**: `{ as_of_date: 'YYYY-MM-DD', amount: 정수(원), memo? }`
 - **동작**: 보유현금 스냅샷을 추가한다(현재시점 리셋). 과거 거래는 지우지 않는다 — 투영의 출발점만 옮긴다
 - **응답**: 201 `{id, as_of_date, amount}` · 400 형식 오류
+
+## draftImport.js
+
+영수증·명세서·문자에서 읽어 낸 거래 초안 입력(#748). 미리보기 → 확인 → 저장(ADR 0008). 파싱은 클라이언트 쪽 LLM 이
+하고 이 라우트는 구조화된 초안만 받는다. 초안 스키마에 카드번호·승인번호·계좌번호 필드는 없다.
+
+### POST /api/draft-import/preview
+- **Body**: `{ source: 'receipt'|'statement'|'sms'|'other', rows: [{ date, amount, merchant, paymentMethodId?, paymentMethodHint?, categoryId?, installmentMonths?, memo? }] }` (200행까지)
+- **동작**: **DB 를 바꾸지 않는다.** 행마다 검사하고(틀린 행은 `valid:false` + `errors`, 전체를 거부하지 않음), 가맹점·메모에 숫자(또는 `*`)가 12자 이상 이어지고 숫자가 4개 이상이면 그 행을 거부한다. 중복 후보 `duplicateOf` = 같은 금액·날짜 ±1일·같아 보이는 가맹점(`installmentDuplicates.merchantMatches`)의 기존 거래 id. 초안 안 중복은 `duplicateInDraft`. `installmentMonths >= 2` 면 `kind:'installment'`. 분류는 지정 > `merchant_category_map` > 같은 이름 가맹점의 최근 수동 거래 분류 > 없음(저장 시 미분류)
+- **응답**: `{ source, rows:[{idx, valid, errors[], warnings[], kind, normalized:{date,amount,merchant,memo,installmentMonths,paymentMethodId,paymentMethod,categoryId,category,categoryBasis}, duplicateOf[], duplicateInDraft}], preview_token, undoable:true }`
+- **오류**: 400 source·rows 오류
+
+### POST /api/draft-import/commit
+- **Body**: 미리보기와 같은 `source`·`rows` + `include`(저장할 행 번호) + `preview_token`
+- **동작**: 다시 계산한 지문이 같을 때만 쓴다. `include` 에 무효 행·할부 행·없는 번호가 있으면 전부 거부한다(400). 한 트랜잭션·한 요청이라 `action_id` 하나. MCP 브리지 요청이면 actor=mcp 라 실행취소 대상이다(오너 결정 2026-12-11). 결제방식은 일시불
+- **응답**: 201 `{ ok:true, imported, transactionIds[], skipped:[{idx, reason:'invalid'|'installment'|'not_included'}], action_id }`
+- **오류**: 428 `{preview_required:true}` · 409 `{preview_stale:true}` · 400
+
+## merchantCategories.js
+
+미분류 거래를 가맹점 단위로 분류하기(#746). 프리뷰 → 확인 → 실행(ADR 0008). 분류를 고르는 것은
+호출하는 쪽(MCP 로 붙은 AI 또는 사람)이고, 이 라우트는 무엇이 바뀌는지 보여 주고 확인된 그대로만 쓴다.
+미분류 = 대분류가 `미분류` 인 카테고리. 파생 거래(`origin != 'manual'`)는 대상이 아니다.
+
+### GET /api/merchant-categories/uncategorized
+- **Query**: `from`·`to`(YYYY-MM-DD, 포함) · `limit`(1~200, 기본 50)
+- **응답**: `{ merchantCount, transactionCount, total, truncated, withoutMerchant:{count,total}, merchants:[{merchant,count,total,firstDate,lastDate,sampleDates[],mapping:{categoryId,category,source,kakaoCategoryGroup}|null}] }`. 금액 합이 큰 순서. 메모는 싣지 않는다
+- **오류**: 400 날짜 형식
+
+### POST /api/merchant-categories/preview
+- **Body**: `{ assignments: [{ merchant, categoryId, applyTo?: 'uncategorized'|'all_past', remember?: boolean }] }` (200개까지, 가맹점 중복 불가)
+- **동작**: **DB 를 바꾸지 않는다.** `uncategorized` 는 그 가맹점의 미분류 거래만, `all_past` 는 다른 분류로 된 과거 거래까지 대상이다. `merchant_category_map` 에 `source='manual'` 매핑이 있는 가맹점은 `conflicts` 로 빼고 손대지 않는다
+- **응답**: `{ count, amount, affected:[{merchant,categoryId,category,applyTo,count,total,from:[{categoryId,category,count,total}],remember,rememberAction:'insert'|'update'|'none',previousMapping}], conflicts:[{merchant,reason:'manual_mapping',message,mappedCategoryId,mappedCategory,proposedCategoryId}], preview_token, undoable:true }`
+- **오류**: 400 지시 오류(빈 목록, 없는·삭제된·미분류 카테고리, 중복 가맹점, applyTo 값)
+
+### POST /api/merchant-categories/apply
+- **Body**: 프리뷰와 같은 `assignments` + `preview_token`
+- **동작**: 프리뷰를 다시 계산해 지문이 같을 때만 쓴다. 한 트랜잭션·한 요청이라 감사 로그의 `action_id` 하나로 묶이고 실행취소 한 번에 전부 돌아간다. `remember` 는 `merchant_category_map` 에 `source='llm_confirmed'` 로 적는다(manual 은 덮지 않는다)
+- **응답**: `{ ok:true, updated, remembered, skipped:[{merchant,reason}], action_id|null }` (바꾼 것이 없으면 `action_id` 는 null)
+- **오류**: 428 `{preview_required:true}` 토큰 없음 · 409 `{preview_stale:true}` 프리뷰 뒤 대상·매핑이 바뀜 · 400 지시 오류
+
+## anomalies.js
+
+평소와 다른 결제(#749). 탐지는 `services/anomalyDetect.js` 순수 함수, 라우트는 읽기와 «정상» 판정 기록만 한다.
+거래를 지우거나 고치지 않는다. 사기 탐지가 아니라 이 기기에 기록된 거래 기준의 «평소와 다름» 이다.
+
+### GET /api/anomalies
+- **Query**: `from`·`to`(YYYY-MM-DD, 선택, 결과로 낼 결제의 날짜 범위) · `kinds`(쉼표 구분, `amount_spike`·`new_merchant_large`·`price_change`·`same_day_duplicate`, 기본 전부) · `include_dismissed`(값이 있으면 «정상» 처리한 것도 낸다)
+- **동작**: 수입이 아닌 카테고리의 거래 중 `origin='manual'`(또는 비어 있음)·금액 > 0·가맹점 있는 것만 본다. 비교 이력은 `from` 앞까지 쓴다
+  - `amount_spike`: 같은 가맹점 이전 결제 중앙값의 3배 이상, 이전 결제 4회 이상일 때만. 6배 이상이면 `severity: high`
+  - `new_merchant_large`: 처음 기록된 가맹점에서 200,000원 이상
+  - `price_change`: 같은 금액이 3회 이어진 뒤 금액이 바뀜. 같은 결제가 `amount_spike` 로 잡히면 내지 않는다
+  - `same_day_duplicate`: 같은 날·같은 금액·같은 가맹점 2건 이상을 한 묶음으로
+- **응답**: `{ data: [{kind, key, transactionIds[], merchant, date, explanation, evidence, severity, dismissed}], dismissedCount }`. `key` 는 `tx:<id>` 또는 `tx:<id>,<id>`
+- **오류**: 400 날짜 형식·모르는 kind
+
+### POST /api/anomalies/dismiss
+- **Body**: `{ kind, key, reason? }` (`key` 는 목록 값 그대로, 500자 이하. `reason` 은 200자에서 자른다)
+- **동작**: `anomaly_dismissals` 에 한 행. 같은 `(kind, key)` 는 한 번만 남는다
+- **응답**: `{ ok: true, created: 0|1 }` · 400 kind/key 오류
+
+### POST /api/anomalies/restore
+- **Body**: `{ kind, key }`
+- **동작**: 판정을 지운다. 다음 목록에 다시 나온다
+- **응답**: `{ ok: true, restored: 0|1 }` · 400 kind/key 오류

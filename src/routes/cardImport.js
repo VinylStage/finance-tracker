@@ -30,6 +30,7 @@ const CARD_COMPANY_LABELS = {
   samsung: '삼성카드',
   hana: '하나카드',
   hyundai: '현대카드',
+  shinhan: '신한카드',
 };
 
 // FND-14(감사): processTransactions 하나에 파일 디코딩·파싱·미리보기 분기·

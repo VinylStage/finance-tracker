@@ -1,6 +1,13 @@
 const XLSX = require('xlsx');
+const path = require('path');
+const fs = require('fs');
 const { UserInputError } = require('../utils/errors');
 const { looksOverseas } = require('./cardOverseas');
+const importEngine = require('./import/engine');
+
+// 신한은 전용 파서 없이 공통 임포트 엔진 프로파일로 읽는다(#813, #761 방향).
+const SHINHAN_PROFILE = JSON.parse(fs.readFileSync(
+  path.join(__dirname, '..', '..', 'config', 'import-profiles', 'shinhan.export.v1.json'), 'utf8'));
 
 // 셀 값을 문자열로 정규화. 없거나 null이면 null 반환.
 function cell(row, i) {
@@ -40,8 +47,9 @@ function detectCardCompany(filename) {
   if (normalized.includes('삼성')) return 'samsung';
   if (normalized.includes('하나')) return 'hana';
   if (normalized.includes('현대')) return 'hyundai';
+  if (normalized.includes('신한')) return 'shinhan';
   // 파일명을 에러 메시지에 반사하지 않는다(입력 반사 방지)
-  throw new UserInputError('지원하지 않는 카드사입니다. 파일 이름에 카드사명(농협·롯데·삼성·하나·현대)이 들어가야 합니다.');
+  throw new UserInputError('지원하지 않는 카드사입니다. 파일 이름에 카드사명(농협·롯데·삼성·하나·현대·신한)이 들어가야 합니다.');
 }
 
 function parseNonghyupExcel(buffer) {
@@ -252,6 +260,8 @@ function parseCardExcel(cardCompany, buffer) {
       rows = parseHanaExcel(buffer); break;
     case 'hyundai':
       rows = parseHyundaiExcel(buffer); break;
+    case 'shinhan':
+      rows = importEngine.run(SHINHAN_PROFILE, buffer); break;
     default:
       throw new Error(`Unknown card company: ${cardCompany}`);
   }

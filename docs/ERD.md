@@ -12,10 +12,18 @@
 
 컬럼 설명의 `{NOT_NULL}` 은 NOT NULL 제약이다.
 
-<!-- schema-fingerprint: 3c6a11a1b2c14b1c -->
+<!-- schema-fingerprint: f74108052eab1eac -->
 
 ```mermaid
 erDiagram
+    anomaly_dismissals {
+        TEXT dismissed_at 
+        INTEGER id PK 
+        TEXT key UK "{NOT_NULL}"
+        TEXT kind UK "{NOT_NULL}"
+        TEXT reason 
+    }
+
     app_settings {
         TEXT key PK 
         TEXT value 
